@@ -2330,20 +2330,83 @@ fn parse_semver(raw: &str) -> (u64, u64, u64) {
 }
 
 async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, AppError> {
+    let cur = crate::config::APP_VERSION;
+    let releases_latest = format!("https://github.com/{}/releases/latest", crate::config::GITHUB_REPO);
+    let fallback_release_url = format!("https://github.com/{}/releases", crate::config::GITHUB_REPO);
+
+    // 1) Primary: follow GitHub /releases/latest redirect (zero API rate limit, exact published tag)
+    if let Ok(resp) = client
+        .head(&releases_latest)
+        .header("User-Agent", format!("AmorikFM/{cur}"))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            let final_url = resp.url().to_string();
+            if let Some((_, raw_tag)) = final_url.rsplit_once("/releases/tag/") {
+                let tag = raw_tag.split(['?', '#']).next().unwrap_or(raw_tag).trim().to_string();
+                let latest = tag.trim_start_matches('v').to_string();
+                if !latest.is_empty() && parse_semver(&latest) != (0, 0, 0) {
+                    let asset_url = format!(
+                        "https://github.com/{}/releases/download/{tag}/AmorikFM_Setup.exe",
+                        crate::config::GITHUB_REPO
+                    );
+                    let asset_ok = client
+                        .head(&asset_url)
+                        .header("User-Agent", format!("AmorikFM/{cur}"))
+                        .send()
+                        .await
+                        .map(|r| r.status().is_success())
+                        .unwrap_or(false);
+                    let dl_url = if asset_ok { Some(asset_url) } else { None };
+                    let tag_ver_url = format!(
+                        "https://raw.githubusercontent.com/{}/{tag}/version.json",
+                        crate::config::GITHUB_REPO
+                    );
+                    let notes = match client
+                        .get(&tag_ver_url)
+                        .header("User-Agent", format!("AmorikFM/{cur}"))
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => r
+                            .json::<Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| v["notes"].as_str().map(String::from))
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    let has_update = parse_semver(&latest) > parse_semver(cur);
+                    return Ok(json!({
+                        "app_version": cur,
+                        "latest_version": latest,
+                        "has_update": has_update,
+                        "download_url": dl_url,
+                        "release_url": final_url,
+                        "notes": notes,
+                        "can_auto_install": dl_url.is_some(),
+                    }));
+                }
+            }
+        }
+    }
+
+    // 2) Secondary: GitHub REST API (exact published tag & browser_download_url)
     let rel_api = format!(
         "https://api.github.com/repos/{}/releases/latest",
         crate::config::GITHUB_REPO
     );
     if let Ok(resp) = client
         .get(&rel_api)
-        .header("User-Agent", format!("AmorikFM/{}", crate::config::APP_VERSION))
+        .header("User-Agent", format!("AmorikFM/{cur}"))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
     {
         if resp.status().is_success() {
             if let Ok(val) = resp.json::<Value>().await {
-                let tag = val["tag_name"].as_str().unwrap_or(crate::config::APP_VERSION);
+                let tag = val["tag_name"].as_str().unwrap_or(cur);
                 let latest = tag.trim_start_matches('v').to_string();
                 let mut dl_url: Option<String> = None;
                 if let Some(assets) = val["assets"].as_array() {
@@ -2358,8 +2421,7 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
                 let release_url = val["html_url"]
                     .as_str()
                     .map(String::from)
-                    .unwrap_or_else(|| format!("https://github.com/{}/releases", crate::config::GITHUB_REPO));
-                let cur = crate::config::APP_VERSION;
+                    .unwrap_or_else(|| fallback_release_url.clone());
                 let has_update = parse_semver(&latest) > parse_semver(cur);
                 return Ok(json!({
                     "app_version": cur,
@@ -2374,13 +2436,14 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
         }
     }
 
+    // 3) Last resort: version.json on main, ALWAYS pinned to the exact tag URL (never /releases/latest/download/)
     let raw_ver_url = format!(
         "https://raw.githubusercontent.com/{}/main/version.json",
         crate::config::GITHUB_REPO
     );
     let resp = client
         .get(&raw_ver_url)
-        .header("User-Agent", format!("AmorikFM/{}", crate::config::APP_VERSION))
+        .header("User-Agent", format!("AmorikFM/{cur}"))
         .send()
         .await
         .map_err(|e| AppError::bad_gateway(format!("Не удалось проверить GitHub: {e}")))?;
@@ -2393,27 +2456,25 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
     let val: Value = resp.json().await?;
     let latest = val["version"]
         .as_str()
-        .unwrap_or(crate::config::APP_VERSION)
+        .unwrap_or(cur)
         .trim_start_matches('v')
         .to_string();
-    let mut dl_url = val["windows_installer_url"].as_str().map(String::from);
-    if let Some(u) = dl_url.as_deref() {
-        let head_ok = client
-            .head(u)
-            .header("User-Agent", format!("AmorikFM/{}", crate::config::APP_VERSION))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false);
-        if !head_ok {
-            dl_url = None;
-        }
-    }
+    let tag_asset_url = format!(
+        "https://github.com/{}/releases/download/v{latest}/AmorikFM_Setup.exe",
+        crate::config::GITHUB_REPO
+    );
+    let head_ok = client
+        .head(&tag_asset_url)
+        .header("User-Agent", format!("AmorikFM/{cur}"))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    let dl_url = if head_ok { Some(tag_asset_url) } else { None };
     let release_url = val["release_url"]
         .as_str()
         .map(String::from)
-        .unwrap_or_else(|| format!("https://github.com/{}/releases", crate::config::GITHUB_REPO));
-    let cur = crate::config::APP_VERSION;
+        .unwrap_or(fallback_release_url);
     let has_update = parse_semver(&latest) > parse_semver(cur);
     Ok(json!({
         "app_version": cur,
@@ -2516,7 +2577,7 @@ async fn install_app_update(
              }}\r\n\
              $normDir = $installDir.TrimEnd('\\').ToLowerInvariant()\r\n\
              Get-Process -ErrorAction SilentlyContinue | Where-Object {{\r\n\
-               $_.ProcessName -in @('AmorikFM', 'AmorikFMServer')\r\n\
+               $_.ProcessName -in @('AmorikFM', 'AmorikFMServer', 'yt-dlp', 'ffmpeg')\r\n\
              }} | ForEach-Object {{\r\n\
                try {{\r\n\
                  $p = $_.Path\r\n\
@@ -2526,7 +2587,8 @@ async fn install_app_update(
                }} catch {{}}\r\n\
              }}\r\n\
              Start-Sleep -Milliseconds 400\r\n\
-             Start-Process -FilePath $setupExe -ArgumentList @('/SILENT', '/SP-', '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS', '/NORESTART', \"/DIR=$installDir\") -Wait\r\n\
+             $dirArg = '/DIR=\"' + $installDir + '\"'\r\n\
+             Start-Process -FilePath $setupExe -ArgumentList @('/SILENT', '/SP-', '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS', '/NORESTART', $dirArg) -Wait\r\n\
              Start-Sleep -Milliseconds 300\r\n\
              $launchExe = Join-Path $installDir $relaunchName\r\n\
              if (-not (Test-Path $launchExe)) {{ $launchExe = Join-Path $installDir 'AmorikFM.exe' }}\r\n\

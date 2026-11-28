@@ -1,9 +1,9 @@
 {
-  "version": "2.1.9",
-  "version_code": 11,
-  "tag": "v2.1.9",
-  "release_url": "https://github.com/playaemor/AmorikFM/releases/latest",
-  "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/latest/download/AmorikFM_Setup.exe",
-  "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/latest/download/AmorikFM.apk",
-  "notes": "AmorikFM v2.1.9:\n• Тексты песен (караоке): исправлена рассинхронизация подсветки слов — добавлен учёт слогов, знаков препинания и локального темпа песни, сохранение пустых LRC-разрывов и тега [offset:], конец фраз и пословные теги в субтитрах YouTube.\n• Подстройка синхронизации: добавлены кнопки -0.5с / +0.5с с сохранением сдвига для конкретного трека на ПК и телефоне."
+  "version": "2.1.10",
+  "version_code": 12,
+  "tag": "v2.1.10",
+  "release_url": "https://github.com/playaemor/AmorikFM/releases/tag/v2.1.10",
+  "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.10/AmorikFM_Setup.exe",
+  "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.10/AmorikFM.apk",
+  "notes": "AmorikFM v2.1.10:\n• Автообновление: исправлена ошибка зацикливания (больше не скачивает старую сборку при rate-limit GitHub API или во время сборки нового релиза на CI).\n• Включает все исправления v2.1.8–v2.1.9 (SoundCloud HLS на Android, мобильная вёрстка таблицы/поиска, слоговой темп и подстройка ±0.5с для текста песен)."
 }

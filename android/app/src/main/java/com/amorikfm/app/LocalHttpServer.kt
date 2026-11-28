@@ -202,7 +202,7 @@ class LocalHttpServer(
                         JSONObject()
                             .put("ok", true)
                             .put("app", "AmorikFM")
-                            .put("version", "2.1.9")
+                            .put("version", "2.1.10")
                             .put("ytdlp", true)
                             .put("ffmpeg", true)
                             .put("track_count", tracks.length())
@@ -1212,11 +1212,58 @@ class LocalHttpServer(
     }
 
     private fun checkGithubUpdate(): JSONObject {
-        val curVer = "2.1.9"
+        val curVer = "2.1.10"
         val client = OkHttpDownloader.getInstance().client
+        val repo = "playaemor/AmorikFM"
+
+        // 1) Primary: follow /releases/latest redirect (zero GitHub API rate limit, exact published tag)
         runCatching {
             val req = Request.Builder()
-                .url("https://api.github.com/repos/playaemor/AmorikFM/releases/latest")
+                .url("https://github.com/$repo/releases/latest")
+                .head()
+                .header("User-Agent", "AmorikFM/$curVer")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val finalUrl = resp.request.url.toString()
+                    if ("/releases/tag/" in finalUrl) {
+                        val tag = finalUrl.substringAfterLast("/releases/tag/").substringBefore('?').substringBefore('#').trim()
+                        val latest = tag.removePrefix("v")
+                        val parsed = parseSemver(latest)
+                        if (latest.isNotEmpty() && (parsed.first > 0 || parsed.second > 0 || parsed.third > 0)) {
+                            val assetUrl = "https://github.com/$repo/releases/download/$tag/AmorikFM.apk"
+                            val assetOk = runCatching {
+                                val hReq = Request.Builder().url(assetUrl).head().header("User-Agent", "AmorikFM/$curVer").build()
+                                client.newCall(hReq).execute().use { it.isSuccessful }
+                            }.getOrDefault(false)
+                            val dlUrl = if (assetOk) assetUrl else null
+                            val notes = runCatching {
+                                val nReq = Request.Builder()
+                                    .url("https://raw.githubusercontent.com/$repo/$tag/version.json")
+                                    .header("User-Agent", "AmorikFM/$curVer")
+                                    .build()
+                                client.newCall(nReq).execute().use { nr ->
+                                    if (nr.isSuccessful) JSONObject(nr.body?.string() ?: "{}").optString("notes", "") else ""
+                                }
+                            }.getOrDefault("")
+                            return JSONObject()
+                                .put("app_version", curVer)
+                                .put("latest_version", latest)
+                                .put("has_update", isNewerSemver(latest, curVer))
+                                .put("download_url", dlUrl ?: JSONObject.NULL)
+                                .put("release_url", finalUrl)
+                                .put("notes", notes)
+                                .put("can_auto_install", dlUrl != null)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Secondary: GitHub REST API
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$repo/releases/latest")
                 .header("User-Agent", "AmorikFM/$curVer")
                 .header("Accept", "application/vnd.github+json")
                 .build()
@@ -1239,35 +1286,34 @@ class LocalHttpServer(
                         .put("latest_version", latest)
                         .put("has_update", isNewerSemver(latest, curVer))
                         .put("download_url", dlUrl ?: JSONObject.NULL)
-                        .put("release_url", valObj.optString("html_url", "https://github.com/playaemor/AmorikFM/releases"))
+                        .put("release_url", valObj.optString("html_url", "https://github.com/$repo/releases"))
                         .put("notes", valObj.optString("body", ""))
                         .put("can_auto_install", dlUrl != null)
                 }
             }
         }
 
+        // 3) Last resort: version.json on main, ALWAYS pinned to the exact tag URL
         val verReq = Request.Builder()
-            .url("https://raw.githubusercontent.com/playaemor/AmorikFM/main/version.json")
+            .url("https://raw.githubusercontent.com/$repo/main/version.json")
             .header("User-Agent", "AmorikFM/$curVer")
             .build()
         client.newCall(verReq).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("GitHub вернул HTTP ${resp.code}")
             val valObj = JSONObject(resp.body?.string() ?: "{}")
             val latest = valObj.optString("version", curVer).removePrefix("v")
-            var dlUrl = valObj.optString("android_apk_url", "").takeIf { it.startsWith("http") }
-            if (dlUrl != null) {
-                val headOk = runCatching {
-                    val hReq = Request.Builder().url(dlUrl!!).head().header("User-Agent", "AmorikFM/$curVer").build()
-                    client.newCall(hReq).execute().use { it.isSuccessful }
-                }.getOrDefault(false)
-                if (!headOk) dlUrl = null
-            }
+            val tagAssetUrl = "https://github.com/$repo/releases/download/v$latest/AmorikFM.apk"
+            val headOk = runCatching {
+                val hReq = Request.Builder().url(tagAssetUrl).head().header("User-Agent", "AmorikFM/$curVer").build()
+                client.newCall(hReq).execute().use { it.isSuccessful }
+            }.getOrDefault(false)
+            val dlUrl = if (headOk) tagAssetUrl else null
             return JSONObject()
                 .put("app_version", curVer)
                 .put("latest_version", latest)
                 .put("has_update", isNewerSemver(latest, curVer))
                 .put("download_url", dlUrl ?: JSONObject.NULL)
-                .put("release_url", valObj.optString("release_url", "https://github.com/playaemor/AmorikFM/releases"))
+                .put("release_url", valObj.optString("release_url", "https://github.com/$repo/releases"))
                 .put("notes", valObj.optString("notes", ""))
                 .put("can_auto_install", dlUrl != null)
         }
@@ -1281,7 +1327,7 @@ class LocalHttpServer(
         val dlClient = OkHttpDownloader.getInstance().client.newBuilder()
             .readTimeout(180, TimeUnit.SECONDS)
             .build()
-        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.9").build()
+        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.10").build()
         dlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Ошибка скачивания APK (HTTP ${resp.code})")
             resp.body?.byteStream()?.use { inp ->
