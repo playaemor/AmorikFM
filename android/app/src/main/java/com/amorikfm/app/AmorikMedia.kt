@@ -1,7 +1,10 @@
 package com.amorikfm.app
 
 import android.content.Context
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.schabi.newpipe.extractor.InfoItem
@@ -84,6 +87,15 @@ class AmorikMedia(
         if (!u.startsWith("http://") && !u.startsWith("https://")) return "unknown"
         if ("open.spotify.com" in u) {
             return if ("/playlist/" in u || "/album/" in u || "/artist/" in u) "spotify_playlist" else "spotify_track"
+        }
+        if ("music.yandex." in u) {
+            return when {
+                "/playlist" in u -> "yandex_playlist"
+                "/track/" in u -> "yandex_track"
+                "/album/" in u -> "yandex_album"
+                "/artist/" in u -> "yandex_artist"
+                else -> "yandex_playlist"
+            }
         }
         if ("youtube.com" in u || "youtu.be" in u || "music.youtube.com" in u) {
             val listVal = Regex("""[?&]list=([^&]+)""").find(u)?.groupValues?.get(1)
@@ -194,6 +206,7 @@ class AmorikMedia(
         val kind = classifyUrl(clean)
         return when (kind) {
             "spotify_playlist", "spotify_track" -> scrapeSpotifyUrl(clean, kind == "spotify_playlist")
+            "yandex_playlist", "yandex_track", "yandex_album", "yandex_artist" -> inspectYandexUrl(clean, kind)
             "youtube_playlist", "soundcloud_playlist", "bandcamp_playlist" -> {
                 val svc = when {
                     kind.startsWith("soundcloud") -> ServiceList.SoundCloud
@@ -220,8 +233,13 @@ class AmorikMedia(
         val pl = svc.getPlaylistExtractor(clean)
         pl.fetchPage()
         val items = JSONArray()
-        pl.initialPage.items.filterIsInstance<StreamInfoItem>().take(100).forEach {
-            items.put(fromStreamInfoItem(it, plat).toJson())
+        var infoPage = pl.initialPage
+        while (true) {
+            infoPage.items.filterIsInstance<StreamInfoItem>().forEach {
+                items.put(fromStreamInfoItem(it, plat).toJson())
+            }
+            if (!infoPage.hasNextPage() || items.length() >= 25000) break
+            infoPage = pl.getPage(infoPage.nextPage)
         }
         return JSONObject()
             .put("kind", "playlist")
@@ -367,12 +385,25 @@ class AmorikMedia(
             .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.1").build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.3").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
             ?: throw IllegalStateException("Не удалось прочитать страницу Spotify")
         val root = JSONObject(jsonRaw)
+        val settingsObj = root.optJSONObject("props")?.optJSONObject("pageProps")?.optJSONObject("state")?.optJSONObject("settings")
+        val accessToken = settingsObj?.optJSONObject("session")?.optString("accessToken", "")?.trim().orEmpty()
+
+        if (isPlaylist && "/playlist/" in url && accessToken.isNotEmpty()) {
+            val plId = url.substringAfter("/playlist/").substringBefore("?").substringBefore("/")
+            if (plId.isNotEmpty()) {
+                val pf = runCatching { fetchSpotifyPlaylistPathfinder(plId, accessToken) }.getOrNull()
+                if (pf != null && pf.optJSONArray("items")?.length() ?: 0 > 0) {
+                    return pf
+                }
+            }
+        }
+
         val entity = root.optJSONObject("props")?.optJSONObject("pageProps")?.optJSONObject("state")?.optJSONObject("data")?.optJSONObject("entity")
             ?: throw IllegalStateException("Плейлист или трек Spotify недоступен")
 
@@ -390,7 +421,7 @@ class AmorikMedia(
             val spIds = (0 until list.length()).map { idx ->
                 list.getJSONObject(idx).optString("uri", "").substringAfterLast(":").ifBlank { null }
             }
-            if (list.length() > 0) {
+            if (list.length() in 1..50) {
                 val exec = Executors.newFixedThreadPool(minOf(8, list.length()))
                 val latch = CountDownLatch(list.length())
                 for (i in 0 until list.length()) {
@@ -463,6 +494,356 @@ class AmorikMedia(
             .put("author", entity.optString("subtitle", "Spotify"))
             .put("cover_url", cover ?: JSONObject.NULL)
             .put("items", items)
+    }
+
+    private fun fetchSpotifyPathfinderPage(playlistId: String, token: String, offset: Int, limit: Int): JSONObject {
+        val bodyJson = JSONObject()
+            .put(
+                "variables",
+                JSONObject()
+                    .put("uri", "spotify:playlist:$playlistId")
+                    .put("offset", offset)
+                    .put("limit", limit)
+                    .put("enableWatchFeedEntrypoint", false)
+            )
+            .put("operationName", "fetchPlaylist")
+            .put(
+                "extensions",
+                JSONObject().put(
+                    "persistedQuery",
+                    JSONObject().put("version", 1).put("sha256Hash", "7982b11e21535cd2594badc40030b745671b61a1fa66766e569d45e6364f3422")
+                )
+            )
+        val req = Request.Builder()
+            .url("https://api-partner.spotify.com/pathfinder/v2/query")
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", "AmorikFM/2.1.3")
+            .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val pfClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
+        pfClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Spotify Pathfinder HTTP ${resp.code}")
+            return JSONObject(resp.body?.string() ?: "{}")
+        }
+    }
+
+    private fun parsePathfinderItems(arr: JSONArray?): List<MediaItem> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<MediaItem>()
+        for (i in 0 until arr.length()) {
+            val it = arr.optJSONObject(i) ?: continue
+            val data = it.optJSONObject("itemV2")?.optJSONObject("data")
+            val uri = data?.optString("uri", "")?.ifBlank { null }
+                ?: it.optJSONObject("itemV3")?.optJSONObject("data")?.optString("uri", "")
+                ?: ""
+            val tid = uri.substringAfterLast(":").ifBlank { "" }
+            val title = data?.optString("name", "")?.ifBlank { null }
+                ?: it.optJSONObject("itemV3")?.optJSONObject("data")?.optJSONObject("identityTrait")?.optString("name", "")
+                ?: ""
+            if (title.isBlank()) continue
+            val artistsList = mutableListOf<String>()
+            val aItems = data?.optJSONObject("artists")?.optJSONArray("items")
+            if (aItems != null) {
+                for (j in 0 until aItems.length()) {
+                    val n = aItems.optJSONObject(j)?.optJSONObject("profile")?.optString("name", "")?.trim()
+                    if (!n.isNullOrBlank()) artistsList.add(n)
+                }
+            }
+            if (artistsList.isEmpty()) {
+                val cItems = it.optJSONObject("itemV3")?.optJSONObject("data")?.optJSONObject("identityTrait")
+                    ?.optJSONObject("contributors")?.optJSONArray("items")
+                if (cItems != null) {
+                    for (j in 0 until cItems.length()) {
+                        val n = cItems.optJSONObject(j)?.optString("name", "")?.trim()
+                        if (!n.isNullOrBlank()) artistsList.add(n)
+                    }
+                }
+            }
+            val artist = if (artistsList.isEmpty()) "Spotify" else artistsList.joinToString(", ")
+            val durMs = data?.optJSONObject("trackDuration")?.optLong("totalMilliseconds", 0L)
+                ?: it.optJSONObject("itemV3")?.optJSONObject("data")?.optJSONObject("consumptionExperienceTrait")
+                    ?.optJSONObject("duration")?.optLong("seconds", 0L)?.times(1000L)
+                ?: 0L
+            val srcs = data?.optJSONObject("albumOfTrack")?.optJSONObject("coverArt")?.optJSONArray("sources")
+            var thumb: String? = null
+            if (srcs != null && srcs.length() > 0) {
+                var bestW = -1
+                for (j in 0 until srcs.length()) {
+                    val s = srcs.optJSONObject(j) ?: continue
+                    val w = s.optInt("width", 0)
+                    val u = s.optString("url", "")
+                    if (u.startsWith("http") && w >= bestW) {
+                        bestW = w
+                        thumb = u
+                    }
+                }
+            }
+            out.add(
+                MediaItem(
+                    platform = "spotify_import",
+                    sourceId = tid,
+                    sourceUrl = null,
+                    sourceTitle = title,
+                    uploader = artist,
+                    title = title,
+                    artist = artist,
+                    durationMs = durMs,
+                    thumbnail = thumb,
+                    spotifyId = tid.ifBlank { null }
+                )
+            )
+        }
+        return out
+    }
+
+    private fun fetchSpotifyPlaylistPathfinder(playlistId: String, token: String): JSONObject {
+        val pageSize = 1000
+        val first = fetchSpotifyPathfinderPage(playlistId, token, 0, pageSize)
+        val pv2 = first.optJSONObject("data")?.optJSONObject("playlistV2")
+            ?: throw IllegalStateException("Spotify Pathfinder: empty playlistV2")
+        val plTitle = pv2.optString("name", "Плейлист Spotify").ifBlank { "Плейлист Spotify" }
+        val plAuthor = pv2.optJSONObject("ownerV2")?.optJSONObject("data")?.optString("name", "Spotify") ?: "Spotify"
+        val coverUrl = pv2.optJSONObject("images")?.optJSONArray("items")?.optJSONObject(0)
+            ?.optJSONArray("sources")?.let { srcs ->
+                if (srcs.length() > 0) srcs.getJSONObject(srcs.length() - 1).optString("url").ifBlank { null } else null
+            }
+        val content = pv2.optJSONObject("content") ?: JSONObject()
+        val total = content.optInt("totalCount", 0)
+        val pages = ConcurrentHashMap<Int, List<MediaItem>>()
+        pages[0] = parsePathfinderItems(content.optJSONArray("items"))
+
+        if (total > pageSize) {
+            val offsets = (pageSize until total step pageSize).toList()
+            val exec = Executors.newFixedThreadPool(minOf(4, offsets.size))
+            val latch = CountDownLatch(offsets.size)
+            for (off in offsets) {
+                exec.execute {
+                    try {
+                        val p = fetchSpotifyPathfinderPage(playlistId, token, off, pageSize)
+                        val arr = p.optJSONObject("data")?.optJSONObject("playlistV2")?.optJSONObject("content")?.optJSONArray("items")
+                        pages[off] = parsePathfinderItems(arr)
+                    } catch (_: Throwable) {
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            latch.await(180, TimeUnit.SECONDS)
+            exec.shutdown()
+        }
+
+        val items = JSONArray()
+        for (off in pages.keys.sorted()) {
+            pages[off]?.forEach { items.put(it.toJson()) }
+        }
+        return JSONObject()
+            .put("kind", "playlist")
+            .put("platform", "spotify_import")
+            .put("title", plTitle)
+            .put("author", plAuthor)
+            .put("cover_url", coverUrl ?: JSONObject.NULL)
+            .put("items", items)
+    }
+
+    private fun yandexCoverUrl(rawUri: String?, size: String): String? {
+        val t = rawUri?.trim().orEmpty()
+        if (t.isEmpty()) return null
+        val withScheme = if (t.startsWith("http://") || t.startsWith("https://")) t else "https://${t.trimStart('/')}"
+        return withScheme.replace("%%", size)
+    }
+
+    private fun yandexTrackToItem(t: JSONObject): MediaItem? {
+        val baseTitle = t.optString("title", "").trim()
+        if (baseTitle.isEmpty()) return null
+        val ver = t.optString("version", "").trim()
+        val title = if (ver.isNotEmpty() && !baseTitle.lowercase().contains(ver.lowercase())) "$baseTitle ($ver)" else baseTitle
+        val arts = t.optJSONArray("artists")
+        val aNames = mutableListOf<String>()
+        if (arts != null) {
+            for (i in 0 until arts.length()) {
+                val n = arts.optJSONObject(i)?.optString("name", "")?.trim()
+                if (!n.isNullOrBlank()) aNames.add(n)
+            }
+        }
+        val artist = if (aNames.isEmpty()) "Неизвестный исполнитель" else aNames.joinToString(", ")
+        val dur = t.optLong("durationMs", 0L)
+        val idStr = t.optString("id", "").trim()
+        val covUri = t.optString("coverUri", "").ifBlank { t.optString("ogImage", "") }
+            .ifBlank { t.optJSONArray("albums")?.optJSONObject(0)?.optString("coverUri", "").orEmpty() }
+        val thumb = yandexCoverUrl(covUri, "400x400")
+        return MediaItem(
+            platform = "yandex_import",
+            sourceId = if (idStr.isNotEmpty()) "ym_$idStr" else "",
+            sourceUrl = null,
+            sourceTitle = title,
+            uploader = artist,
+            title = title,
+            artist = artist,
+            durationMs = dur,
+            thumbnail = thumb
+        )
+    }
+
+    private fun fetchYandexJson(url: String): JSONObject {
+        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.3").header("Accept", "application/json").build()
+        val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
+        ymClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Яндекс Музыка вернула ошибку (${resp.code}) — проверьте, что плейлист публичный")
+            }
+            return JSONObject(resp.body?.string() ?: "{}")
+        }
+    }
+
+    private fun fetchYandexTracksBatch(ids: List<String>): Map<String, JSONObject> {
+        val map = ConcurrentHashMap<String, JSONObject>()
+        if (ids.isEmpty()) return map
+        val chunks = ids.chunked(400)
+        val exec = Executors.newFixedThreadPool(minOf(4, chunks.size))
+        val latch = CountDownLatch(chunks.size)
+        val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
+        for (chunk in chunks) {
+            exec.execute {
+                try {
+                    val body = FormBody.Builder().add("track-ids", chunk.joinToString(",")).build()
+                    val req = Request.Builder().url("https://api.music.yandex.net/tracks")
+                        .header("User-Agent", "AmorikFM/2.1.3").post(body).build()
+                    ymClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("result")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val t = arr.optJSONObject(i) ?: continue
+                                    val tid = t.optString("id", "")
+                                    if (tid.isNotEmpty()) map[tid] = t
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }
+        latch.await(180, TimeUnit.SECONDS)
+        exec.shutdown()
+        return map
+    }
+
+    private fun inspectYandexUrl(rawUrl: String, kind: String): JSONObject {
+        val uri = URI(rawUrl)
+        val segs = (uri.path ?: "").split('/').filter { it.isNotEmpty() }
+        when (kind) {
+            "yandex_track" -> {
+                val tid = segs.indexOf("track").takeIf { it >= 0 }?.let { segs.getOrNull(it + 1) }
+                    ?: throw IllegalArgumentException("Не найден ID трека Яндекс Музыки")
+                val arr = fetchYandexJson("https://api.music.yandex.net/tracks/$tid").optJSONArray("result")
+                val entry = arr?.optJSONObject(0)?.let { yandexTrackToItem(it) }
+                    ?: throw IllegalStateException("Трек Яндекс Музыки не найден")
+                return JSONObject().put("kind", "track").put("platform", "yandex_import")
+                    .put("title", entry.title).put("author", entry.artist)
+                    .put("cover_url", entry.thumbnail ?: JSONObject.NULL)
+                    .put("items", JSONArray().put(entry.toJson()))
+            }
+            "yandex_album" -> {
+                val aid = segs.indexOf("album").takeIf { it >= 0 }?.let { segs.getOrNull(it + 1) }
+                    ?: throw IllegalArgumentException("Не найден ID альбома Яндекс Музыки")
+                val res = fetchYandexJson("https://api.music.yandex.net/albums/$aid/with-tracks").optJSONObject("result")
+                    ?: throw IllegalStateException("Альбом Яндекс Музыки не найден")
+                val title = res.optString("title", "Альбом Яндекс Музыки")
+                val cov = yandexCoverUrl(res.optString("coverUri", "").ifBlank { res.optString("ogImage", "") }, "600x600")
+                val items = JSONArray()
+                val vols = res.optJSONArray("volumes")
+                if (vols != null) {
+                    for (vi in 0 until vols.length()) {
+                        val trs = vols.optJSONArray(vi) ?: continue
+                        for (ti in 0 until trs.length()) {
+                            trs.optJSONObject(ti)?.let { yandexTrackToItem(it)?.let { mi -> items.put(mi.toJson()) } }
+                        }
+                    }
+                }
+                return JSONObject().put("kind", "playlist").put("platform", "yandex_import")
+                    .put("title", title).put("author", "Яндекс Музыка")
+                    .put("cover_url", cov ?: JSONObject.NULL).put("items", items)
+            }
+            "yandex_artist" -> {
+                val artId = segs.indexOf("artist").takeIf { it >= 0 }?.let { segs.getOrNull(it + 1) }
+                    ?: throw IllegalArgumentException("Не найден ID исполнителя Яндекс Музыки")
+                val brief = runCatching { fetchYandexJson("https://api.music.yandex.net/artists/$artId/brief-info") }.getOrNull()
+                val artObj = brief?.optJSONObject("result")?.optJSONObject("artist")
+                val artName = artObj?.optString("name", "Исполнитель")?.ifBlank { "Исполнитель" } ?: "Исполнитель"
+                val cov = yandexCoverUrl(artObj?.optJSONObject("cover")?.optString("uri", ""), "600x600")
+                val items = JSONArray()
+                var page = 0
+                while (true) {
+                    val pJson = fetchYandexJson("https://api.music.yandex.net/artists/$artId/tracks?page=$page&page-size=200").optJSONObject("result")
+                        ?: break
+                    val arr = pJson.optJSONArray("tracks") ?: break
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { yandexTrackToItem(it)?.let { mi -> items.put(mi.toJson()) } }
+                    }
+                    val total = pJson.optJSONObject("pager")?.optInt("total", 0) ?: 0
+                    if (arr.length() == 0 || items.length() >= total || items.length() >= 25000) break
+                    page++
+                }
+                return JSONObject().put("kind", "playlist").put("platform", "yandex_import")
+                    .put("title", artName).put("author", artName)
+                    .put("cover_url", cov ?: JSONObject.NULL).put("items", items)
+            }
+            else -> {
+                val uIdx = segs.indexOf("users")
+                val pIdx = segs.indexOfFirst { it == "playlists" || it == "playlist" }
+                val apiUrl = if (uIdx >= 0 && pIdx > uIdx && segs.size > pIdx + 1) {
+                    "https://api.music.yandex.net/users/${segs[uIdx + 1]}/playlists/${segs[pIdx + 1]}"
+                } else if (pIdx >= 0 && segs.size > pIdx + 1) {
+                    "https://api.music.yandex.net/playlist/${segs[pIdx + 1]}"
+                } else {
+                    throw IllegalArgumentException("Некорректная ссылка Яндекс Музыки")
+                }
+                val root = runCatching { fetchYandexJson(apiUrl) }.getOrElse { firstErr ->
+                    val htmlReq = Request.Builder().url(rawUrl).header("User-Agent", OkHttpDownloader.USER_AGENT).build()
+                    val resolved = http.newCall(htmlReq).execute().use { r ->
+                        val body = r.body?.string() ?: ""
+                        val mUuid = Regex(""""playlistUuid"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.get(1)
+                        if (!mUuid.isNullOrBlank() && !mUuid.startsWith("lk.")) "https://api.music.yandex.net/playlist/$mUuid" else null
+                    } ?: throw firstErr
+                    fetchYandexJson(resolved)
+                }
+                val res = root.optJSONObject("result")
+                    ?: throw IllegalStateException("Плейлист Яндекс Музыки не найден или закрыт")
+                val plTitle = res.optString("title", "Плейлист Яндекс Музыки")
+                val plAuthor = res.optJSONObject("owner")?.let { it.optString("name").ifBlank { it.optString("login") } } ?: "Яндекс Музыка"
+                val covUri = res.optJSONObject("cover")?.optString("uri", "").orEmpty()
+                    .ifBlank { res.optString("ogImage", "") }
+                    .ifBlank { res.optJSONObject("cover")?.optJSONArray("itemsUri")?.optString(0, "").orEmpty() }
+                val cov = yandexCoverUrl(covUri, "600x600")
+                val rawTracks = res.optJSONArray("tracks") ?: JSONArray()
+                val missing = mutableListOf<String>()
+                for (i in 0 until rawTracks.length()) {
+                    val obj = rawTracks.optJSONObject(i) ?: continue
+                    val inner = obj.optJSONObject("track")
+                    if (inner == null || !inner.has("title")) {
+                        val tid = obj.optString("id", "")
+                        if (tid.isNotEmpty()) missing.add(tid)
+                    }
+                }
+                val fetchedMap = if (missing.isNotEmpty()) fetchYandexTracksBatch(missing) else emptyMap()
+                val items = JSONArray()
+                for (i in 0 until rawTracks.length()) {
+                    val obj = rawTracks.optJSONObject(i) ?: continue
+                    val inner = obj.optJSONObject("track")?.takeIf { it.has("title") }
+                        ?: obj.optString("id", "").let { fetchedMap[it] }
+                    if (inner != null) {
+                        yandexTrackToItem(inner)?.let { items.put(it.toJson()) }
+                    }
+                }
+                if (items.length() == 0) throw IllegalStateException("Плейлист Яндекс Музыки пуст")
+                return JSONObject().put("kind", "playlist").put("platform", "yandex_import")
+                    .put("title", plTitle).put("author", plAuthor)
+                    .put("cover_url", cov ?: JSONObject.NULL).put("items", items)
+            }
+        }
     }
 
     private fun fromStreamInfoItem(item: StreamInfoItem, plat: String): MediaItem {

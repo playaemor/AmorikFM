@@ -77,6 +77,10 @@ class AmorikDb(
             )
             """.trimIndent()
         )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_tracks_source_url ON tracks(source_url)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_tracks_spotify_id ON tracks(spotify_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source_type, source_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_pt_order ON playlist_tracks(playlist_id, position)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -107,6 +111,10 @@ class AmorikDb(
         if ("is_pinned" !in plCols) db.execSQL("ALTER TABLE playlists ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
         runCatching {
             db.execSQL("UPDATE playlists SET description = '' WHERE description LIKE 'Импортировано (%)' OR description LIKE '%(spotify_import)%'")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_tracks_source_url ON tracks(source_url)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_tracks_spotify_id ON tracks(spotify_id)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source_type, source_id)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_pt_order ON playlist_tracks(playlist_id, position)")
         }
     }
 
@@ -442,6 +450,11 @@ class AmorikDb(
                 if (c.moveToFirst()) return trackFromCursor(c, false)
             }
         }
+        if (!sourceId.isNullOrBlank() && (sourceType == "youtube" || sourceType == "soundcloud" || sourceType == "yandex_import")) {
+            readableDatabase.rawQuery("SELECT * FROM tracks WHERE source_type = ? AND source_id = ?", arrayOf(sourceType, sourceId)).use { c ->
+                if (c.moveToFirst()) return trackFromCursor(c, false)
+            }
+        }
         if (!spotifyId.isNullOrBlank()) {
             readableDatabase.rawQuery("SELECT * FROM tracks WHERE spotify_id = ?", arrayOf(spotifyId)).use { c ->
                 if (c.moveToFirst()) return trackFromCursor(c, false)
@@ -463,6 +476,84 @@ class AmorikDb(
         }
         val id = writableDatabase.insert("tracks", null, vals)
         return getTrack(id)!!
+    }
+
+    @Synchronized
+    fun bulkImportTracksToPlaylist(playlistId: Long?, entries: List<MediaItem>): JSONArray {
+        val out = JSONArray()
+        if (entries.isEmpty()) return out
+        val wdb = writableDatabase
+        val now = utcNow()
+        wdb.beginTransaction()
+        try {
+            var nextPos = if (playlistId != null) {
+                wdb.rawQuery(
+                    "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?",
+                    arrayOf(playlistId.toString())
+                ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+            } else 0L
+
+            for (entry in entries) {
+                var tid: Long? = null
+                if (!entry.sourceUrl.isNullOrBlank()) {
+                    wdb.rawQuery("SELECT id FROM tracks WHERE source_url = ?", arrayOf(entry.sourceUrl)).use { c ->
+                        if (c.moveToFirst()) tid = c.getLong(0)
+                    }
+                }
+                if (tid == null && entry.sourceId.isNotEmpty() && (entry.platform == "youtube" || entry.platform == "soundcloud" || entry.platform == "yandex_import")) {
+                    wdb.rawQuery("SELECT id FROM tracks WHERE source_type = ? AND source_id = ?", arrayOf(entry.platform, entry.sourceId)).use { c ->
+                        if (c.moveToFirst()) tid = c.getLong(0)
+                    }
+                }
+                if (tid == null && !entry.spotifyId.isNullOrBlank()) {
+                    wdb.rawQuery("SELECT id FROM tracks WHERE spotify_id = ?", arrayOf(entry.spotifyId)).use { c ->
+                        if (c.moveToFirst()) tid = c.getLong(0)
+                    }
+                }
+                val finalTid = tid ?: run {
+                    val vals = ContentValues().apply {
+                        put("title", entry.title.trim().ifEmpty { "Без названия" })
+                        put("artist", entry.artist.trim().ifEmpty { "Неизвестный исполнитель" })
+                        put("duration_ms", entry.durationMs.coerceAtLeast(0L))
+                        put("source_type", entry.platform)
+                        if (!entry.sourceUrl.isNullOrBlank()) put("source_url", entry.sourceUrl)
+                        if (entry.sourceId.isNotEmpty()) put("source_id", entry.sourceId)
+                        if (entry.sourceTitle.isNotEmpty()) put("source_title", entry.sourceTitle)
+                        if (!entry.thumbnail.isNullOrBlank()) put("cover_remote_url", entry.thumbnail)
+                        if (!entry.spotifyId.isNullOrBlank()) put("spotify_id", entry.spotifyId)
+                        put("added_at", now)
+                    }
+                    wdb.insert("tracks", null, vals)
+                }
+                if (tid != null && !entry.thumbnail.isNullOrBlank()) {
+                    wdb.execSQL(
+                        "UPDATE tracks SET cover_remote_url = COALESCE(cover_remote_url, ?) WHERE id = ?",
+                        arrayOf(entry.thumbnail, finalTid)
+                    )
+                }
+                if (playlistId != null) {
+                    val ptVals = ContentValues().apply {
+                        put("playlist_id", playlistId)
+                        put("track_id", finalTid)
+                        put("position", nextPos)
+                        put("added_at", now)
+                    }
+                    val rowId = wdb.insertWithOnConflict("playlist_tracks", null, ptVals, SQLiteDatabase.CONFLICT_IGNORE)
+                    if (rowId >= 0) nextPos++
+                }
+                out.put(
+                    JSONObject()
+                        .put("id", finalTid)
+                        .put("title", entry.title)
+                        .put("artist", entry.artist)
+                        .put("is_cached", false)
+                )
+            }
+            wdb.setTransactionSuccessful()
+        } finally {
+            wdb.endTransaction()
+        }
+        return out
     }
 
     @Synchronized

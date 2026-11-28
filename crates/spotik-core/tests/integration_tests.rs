@@ -2,6 +2,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use spotik_core::config::AppPaths;
+use spotik_core::db::BulkTrackInsert;
 use spotik_core::media::{classify_url, parse_import_text, score_candidate, MediaEntry};
 use spotik_core::{build_router, AppState};
 use std::fs;
@@ -335,4 +336,91 @@ async fn test_generic_url_classification_and_legacy_description_cleanup() {
     let pls = st2.db.list_playlists().await.unwrap();
     assert_eq!(pls.len(), 1);
     assert_eq!(pls[0].description, "");
+}
+
+#[tokio::test]
+async fn test_yandex_url_classification_and_bulk_large_playlist_import() {
+    assert_eq!(
+        classify_url("https://music.yandex.ru/users/yamusic-daily/playlists/1036"),
+        "yandex_playlist"
+    );
+    assert_eq!(
+        classify_url("https://music.yandex.ru/playlists/f1cc465f-2333-8cf8-a886-a8d9a4ad2d8f"),
+        "yandex_playlist"
+    );
+    assert_eq!(
+        classify_url("https://music.yandex.kz/album/12345"),
+        "yandex_album"
+    );
+    assert_eq!(
+        classify_url("https://music.yandex.ru/album/12345/track/67890"),
+        "yandex_track"
+    );
+    assert_eq!(
+        classify_url("https://music.yandex.ru/track/67890"),
+        "yandex_track"
+    );
+    assert_eq!(
+        classify_url("https://music.yandex.ru/artist/41114"),
+        "yandex_artist"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().unwrap();
+    let st = AppState::init(paths).unwrap();
+
+    let pl = st
+        .db
+        .create_playlist("Большой плейлист 2500".into(), "".into(), "Friend".into(), None)
+        .await
+        .unwrap();
+
+    let items: Vec<BulkTrackInsert> = (0..2500)
+        .map(|i| BulkTrackInsert {
+            title: format!("Track #{i}"),
+            artist: format!("Artist {}", i % 50),
+            duration_ms: 180_000 + (i as i64) * 100,
+            source_type: "yandex_import".into(),
+            source_url: Some(format!("https://music.yandex.ru/track/{}", 100000 + i)),
+            source_id: Some(format!("ym_{}", 100000 + i)),
+            source_title: Some(format!("Artist {} - Track #{i}", i % 50)),
+            cover_file: None,
+            cover_remote_url: Some(format!("https://avatars.yandex.net/get-music-content/1/cov_{i}/600x600")),
+            spotify_id: None,
+        })
+        .collect();
+
+    let inserted = st
+        .db
+        .bulk_import_tracks_to_playlist(Some(pl.id), items)
+        .await
+        .unwrap();
+    assert_eq!(inserted.len(), 2500);
+
+    // Re-importing overlapping batch must deduplicate without creating duplicates in playlist
+    let dup_items: Vec<BulkTrackInsert> = (0..100)
+        .map(|i| BulkTrackInsert {
+            title: format!("Track #{i}"),
+            artist: format!("Artist {}", i % 50),
+            duration_ms: 180_000,
+            source_type: "yandex_import".into(),
+            source_url: Some(format!("https://music.yandex.ru/track/{}", 100000 + i)),
+            source_id: Some(format!("ym_{}", 100000 + i)),
+            source_title: None,
+            cover_file: None,
+            cover_remote_url: None,
+            spotify_id: None,
+        })
+        .collect();
+    st.db
+        .bulk_import_tracks_to_playlist(Some(pl.id), dup_items)
+        .await
+        .unwrap();
+
+    let full_pl = st.db.get_playlist(pl.id).await.unwrap().unwrap();
+    let pl_tracks = full_pl.tracks.unwrap();
+    assert_eq!(pl_tracks.len(), 2500);
+    assert_eq!(pl_tracks[0].title, "Track #0");
+    assert_eq!(pl_tracks[2499].title, "Track #2499");
 }

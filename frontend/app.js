@@ -98,6 +98,7 @@ const state = {
   uploadTargetPlaylistId: null,
   coverTargetPlaylistId: null,
   feedObserver: null,
+  trackTableObserver: null,
 };
 
 const els = {};
@@ -231,6 +232,7 @@ function sourceBadge(src) {
   if (s === 'youtube') return '<span class="badge badge-yt">YouTube</span>';
   if (s === 'soundcloud') return '<span class="badge badge-sc">SoundCloud</span>';
   if (s === 'spotify_seed' || s === 'spotify_import') return '<span class="badge badge-sp">Spotify</span>';
+  if (s === 'yandex_import' || s === 'yandex') return '<span class="badge badge-ym">Яндекс</span>';
   if (s === 'bandcamp') return '<span class="badge badge-bc">Bandcamp</span>';
   if (s === 'vk' || s === 'tiktok' || s === 'vimeo' || s === 'mixcloud' || s === 'web') {
     const lbl = s === 'web' ? 'Ссылка' : s.toUpperCase();
@@ -244,6 +246,7 @@ function sourceLabel(src) {
   if (s === 'youtube') return 'YouTube';
   if (s === 'soundcloud') return 'SoundCloud';
   if (s === 'spotify_seed' || s === 'spotify_import') return 'Spotify';
+  if (s === 'yandex_import' || s === 'yandex') return 'Яндекс Музыка';
   if (s === 'bandcamp') return 'Bandcamp';
   if (s === 'vk' || s === 'tiktok' || s === 'vimeo' || s === 'mixcloud') return s.toUpperCase();
   if (s === 'web') return 'Ссылка';
@@ -590,6 +593,12 @@ function serializePlayerSnapshot() {
     : ((tr.duration_ms || 0) / 1000);
   const curSec = (a && Number.isFinite(a.currentTime)) ? a.currentTime : 0;
   const cov = coverSrc(tr) || '';
+  const curIdx = Math.max(0, state.player.cursor);
+  const winStart = Math.max(0, curIdx - 20);
+  const upIndices = state.player.order.slice(winStart, curIdx + 150);
+  const winQueue = upIndices.map((idx) => state.player.queue[idx]).filter(Boolean);
+  const winOrder = winQueue.map((_, i) => i);
+  const winCursor = Math.min(curIdx - winStart, Math.max(0, winQueue.length - 1));
   return {
     title: tr.title || 'AmorikFM',
     artist: tr.artist || 'AmorikFM',
@@ -600,9 +609,9 @@ function serializePlayerSnapshot() {
     duration_ms: Math.round(durSec * 1000),
     full_state: {
       track: tr,
-      queue: state.player.queue.slice(0, 200),
-      order: state.player.order.slice(0, 200),
-      cursor: state.player.cursor,
+      queue: winQueue,
+      order: winOrder,
+      cursor: winCursor,
       playing: !!(a && !a.paused),
       source_view: state.player.sourceView || null,
       source_playlist_id: state.player.sourcePlaylistId ?? null,
@@ -898,7 +907,7 @@ function setLoadingSpinner(on) {
 
 function sanitizePlaylistDesc(desc) {
   return String(desc || '')
-    .replace(/\s*\([^)]*(?:spotify_import|spotify_seed|youtube|soundcloud|import)[^)]*\)/gi, '')
+    .replace(/\s*\([^)]*(?:spotify_import|spotify_seed|yandex_import|yandex|youtube|soundcloud|import)[^)]*\)/gi, '')
     .trim();
 }
 
@@ -1275,7 +1284,9 @@ function renderQueueDrawer() {
     els.queueList.innerHTML = '<div style="color:var(--text-secondary);font-size:13px;padding:12px 4px">Очередь пуста</div>';
     return;
   }
-  els.queueList.innerHTML = upcoming
+  const shown = upcoming.slice(0, 100);
+  const moreCount = upcoming.length - shown.length;
+  els.queueList.innerHTML = shown
     .map((qIdx, offset) => {
       const t = state.player.queue[qIdx];
       if (!t) return '';
@@ -1294,7 +1305,9 @@ function renderQueueDrawer() {
         </div>
       `;
     })
-    .join('');
+    .join('') + (moreCount > 0
+      ? `<div style="color:var(--text-secondary);font-size:12px;padding:10px 8px;text-align:center">и ещё ${moreCount} треков в очереди</div>`
+      : '');
 
   els.queueList.querySelectorAll('[data-qaddpl]').forEach((btn) => {
     btn.onclick = (e) => {
@@ -1551,7 +1564,7 @@ async function renderPlaylistView() {
         <div class="empty-state" style="max-width:560px;margin:40px auto">
           <h3>Добро пожаловать в AmorikFM</h3>
           <p style="margin-bottom:20px;line-height:1.55">
-            Медиатека пока пуста. Создайте плейлист, найдите треки на YouTube и SoundCloud, вставьте ссылку Spotify или загрузите файл переноса с другого устройства.
+            Медиатека пока пуста. Создайте плейлист, найдите треки на YouTube и SoundCloud, вставьте ссылку Spotify или Яндекс Музыки, либо загрузите файл переноса.
           </p>
           <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
             <button class="pill-cta" id="emptyCreatePlBtn">Создать плейлист</button>
@@ -1960,12 +1973,17 @@ function pollBatchJob(jobId) {
   state.batchPollTimer = setInterval(tick, 1400);
 }
 
-function renderTrackTableHtml(tracks, draggable) {
-  const rows = tracks
-    .map((t, idx) => {
+const TRACK_TABLE_PAGE_SIZE = 200;
+
+function renderTrackRowsSliceHtml(tracks, startIdx, endIdx, draggable) {
+  const curId = state.player.currentTrack && !state.player.currentTrack.isExternal ? state.player.currentTrack.id : null;
+  const eqPaused = !state.player.playing;
+  return tracks
+    .slice(startIdx, endIdx)
+    .map((t, offset) => {
+      const idx = startIdx + offset;
       const cov = coverSrc(t);
-      const isPlaying = Boolean(state.player.currentTrack && !state.player.currentTrack.isExternal && state.player.currentTrack.id === t.id);
-      const eqPaused = !state.player.playing;
+      const isPlaying = Boolean(curId && curId === t.id);
       const isDl = state.downloadingIds.has(t.id);
       const dlClass = t.is_cached ? 'cached' : '';
       const dlTitle = t.is_cached ? 'Трек скачан офлайн' : 'Скачать трек офлайн';
@@ -2012,6 +2030,20 @@ function renderTrackTableHtml(tracks, draggable) {
       `;
     })
     .join('');
+}
+
+function renderTrackTableHtml(tracks, draggable) {
+  const initialCount = Math.min(tracks.length, TRACK_TABLE_PAGE_SIZE);
+  const rows = renderTrackRowsSliceHtml(tracks, 0, initialCount, draggable);
+  const rem = tracks.length - initialCount;
+  const moreHtml = rem > 0
+    ? `
+      <div class="track-table-more" id="trackTableMoreWrap">
+        <button class="pill-secondary" id="loadMoreRowsBtn">Показать ещё (+${Math.min(TRACK_TABLE_PAGE_SIZE, rem)}, показано ${initialCount} из ${tracks.length})</button>
+        <button class="pill-secondary" id="loadAllRowsBtn">Показать все (${tracks.length})</button>
+      </div>
+    `
+    : '';
 
   return `
     <div class="track-table-head">
@@ -2021,70 +2053,143 @@ function renderTrackTableHtml(tracks, draggable) {
       <div style="text-align:right">Действия</div>
       <div style="text-align:right">Время</div>
     </div>
-    <div>${rows}</div>
+    <div id="trackTableRows">${rows}</div>
+    ${moreHtml}
   `;
 }
 
+function bindTrackRowElement(row, tracks, trackMap, draggable, playlistId, playCtx) {
+  const id = Number(row.dataset.trackId);
+  row.ondblclick = () => playTrackFromList(id, tracks, playCtx);
+  const playBtn = row.querySelector('.track-row-play-btn');
+  if (playBtn) playBtn.onclick = (e) => { e.stopPropagation(); playTrackFromList(id, tracks, playCtx); };
+
+  const dlBtn = row.querySelector('[data-dl-id]');
+  if (dlBtn) dlBtn.onclick = (e) => { e.stopPropagation(); downloadSingleTrack(id, dlBtn); };
+
+  const addPlBtn = row.querySelector('[data-addpl-id]');
+  if (addPlBtn) {
+    addPlBtn.onclick = (e) => {
+      e.stopPropagation();
+      const tr = trackMap.get(id);
+      if (tr) openAddToPlaylistModal(tr);
+    };
+  }
+
+  const likeBtn = row.querySelector('[data-like-id]');
+  if (likeBtn) likeBtn.onclick = (e) => { e.stopPropagation(); toggleTrackLike(id); };
+
+  const ctxBtn = row.querySelector('[data-ctx-id]');
+  if (ctxBtn) {
+    ctxBtn.onclick = (e) => {
+      e.stopPropagation();
+      const tr = trackMap.get(id);
+      if (tr) openTrackContextMenu(tr, e.clientX, e.clientY, playlistId);
+    };
+  }
+
+  row.oncontextmenu = (e) => {
+    e.preventDefault();
+    const tr = trackMap.get(id);
+    if (tr) openTrackContextMenu(tr, e.clientX, e.clientY, playlistId);
+  };
+
+  if (draggable && playlistId) {
+    row.ondragstart = () => { state.dragTrackId = id; };
+    row.ondragover = (e) => { e.preventDefault(); row.classList.add('drag-over'); };
+    row.ondragleave = () => row.classList.remove('drag-over');
+    row.ondrop = async (e) => {
+      e.preventDefault();
+      row.classList.remove('drag-over');
+      if (!state.dragTrackId || state.dragTrackId === id) return;
+      const order = tracks.map((t) => t.id);
+      const fromIdx = order.indexOf(state.dragTrackId);
+      const toIdx = order.indexOf(id);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const [moved] = order.splice(fromIdx, 1);
+      order.splice(toIdx, 0, moved);
+      await api(`/api/playlists/${playlistId}/reorder`, { method: 'PUT', body: { track_ids: order } });
+      await renderPlaylistView();
+    };
+  }
+}
+
 function bindTrackTableEvents(tracks, draggable, playlistId) {
+  if (state.trackTableObserver) {
+    state.trackTableObserver.disconnect();
+    state.trackTableObserver = null;
+  }
   const playCtx = {
     view: playlistId ? 'playlist' : state.activeView,
     playlistId: playlistId || null,
   };
-  document.querySelectorAll('.track-row').forEach((row) => {
-    const id = Number(row.dataset.trackId);
-    row.ondblclick = () => playTrackFromList(id, tracks, playCtx);
-    const playBtn = row.querySelector('.track-row-play-btn');
-    if (playBtn) playBtn.onclick = (e) => { e.stopPropagation(); playTrackFromList(id, tracks, playCtx); };
-
-    const dlBtn = row.querySelector('[data-dl-id]');
-    if (dlBtn) dlBtn.onclick = (e) => { e.stopPropagation(); downloadSingleTrack(id, dlBtn); };
-
-    const addPlBtn = row.querySelector('[data-addpl-id]');
-    if (addPlBtn) {
-      addPlBtn.onclick = (e) => {
-        e.stopPropagation();
-        const tr = tracks.find((x) => x.id === id);
-        if (tr) openAddToPlaylistModal(tr);
-      };
-    }
-
-    const likeBtn = row.querySelector('[data-like-id]');
-    if (likeBtn) likeBtn.onclick = (e) => { e.stopPropagation(); toggleTrackLike(id); };
-
-    const ctxBtn = row.querySelector('[data-ctx-id]');
-    if (ctxBtn) {
-      ctxBtn.onclick = (e) => {
-        e.stopPropagation();
-        const tr = tracks.find((x) => x.id === id);
-        if (tr) openTrackContextMenu(tr, e.clientX, e.clientY, playlistId);
-      };
-    }
-
-    row.oncontextmenu = (e) => {
-      e.preventDefault();
-      const tr = tracks.find((x) => x.id === id);
-      if (tr) openTrackContextMenu(tr, e.clientX, e.clientY, playlistId);
-    };
-
-    if (draggable && playlistId) {
-      row.ondragstart = () => { state.dragTrackId = id; };
-      row.ondragover = (e) => { e.preventDefault(); row.classList.add('drag-over'); };
-      row.ondragleave = () => row.classList.remove('drag-over');
-      row.ondrop = async (e) => {
-        e.preventDefault();
-        row.classList.remove('drag-over');
-        if (!state.dragTrackId || state.dragTrackId === id) return;
-        const order = tracks.map((t) => t.id);
-        const fromIdx = order.indexOf(state.dragTrackId);
-        const toIdx = order.indexOf(id);
-        if (fromIdx < 0 || toIdx < 0) return;
-        const [moved] = order.splice(fromIdx, 1);
-        order.splice(toIdx, 0, moved);
-        await api(`/api/playlists/${playlistId}/reorder`, { method: 'PUT', body: { track_ids: order } });
-        await renderPlaylistView();
-      };
-    }
+  const trackMap = new Map(tracks.map((t) => [t.id, t]));
+  const rowsHost = $('trackTableRows');
+  const rootEl = rowsHost || document;
+  rootEl.querySelectorAll('.track-row').forEach((row) => {
+    bindTrackRowElement(row, tracks, trackMap, draggable, playlistId, playCtx);
   });
+
+  let renderedCount = Math.min(tracks.length, TRACK_TABLE_PAGE_SIZE);
+  const appendMoreRows = (batchSize) => {
+    if (!rowsHost || renderedCount >= tracks.length) return;
+    const nextEnd = Math.min(tracks.length, renderedCount + batchSize);
+    const html = renderTrackRowsSliceHtml(tracks, renderedCount, nextEnd, draggable);
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const newRows = Array.from(tpl.content.querySelectorAll('.track-row'));
+    newRows.forEach((row) => bindTrackRowElement(row, tracks, trackMap, draggable, playlistId, playCtx));
+    rowsHost.appendChild(tpl.content);
+    renderedCount = nextEnd;
+    updatePlayButtons();
+
+    const moreWrap = $('trackTableMoreWrap');
+    if (moreWrap) {
+      const rem = tracks.length - renderedCount;
+      if (rem <= 0) {
+        moreWrap.remove();
+        if (state.trackTableObserver) {
+          state.trackTableObserver.disconnect();
+          state.trackTableObserver = null;
+        }
+      } else {
+        const moreBtn = $('loadMoreRowsBtn');
+        if (moreBtn) {
+          moreBtn.textContent = `Показать ещё (+${Math.min(TRACK_TABLE_PAGE_SIZE, rem)}, показано ${renderedCount} из ${tracks.length})`;
+        }
+      }
+    }
+  };
+
+  const moreWrap = $('trackTableMoreWrap');
+  const moreBtn = $('loadMoreRowsBtn');
+  const allBtn = $('loadAllRowsBtn');
+  if (moreBtn) moreBtn.onclick = () => appendMoreRows(TRACK_TABLE_PAGE_SIZE);
+  if (allBtn) {
+    allBtn.onclick = () => {
+      if (tracks.length - renderedCount > 2000) {
+        appendMoreRows(1000);
+        return;
+      }
+      appendMoreRows(tracks.length - renderedCount);
+    };
+  }
+  if (moreWrap && 'IntersectionObserver' in window) {
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (!document.body.contains(moreWrap)) {
+          obs.disconnect();
+          return;
+        }
+        if (entries.some((e) => e.isIntersecting)) {
+          appendMoreRows(TRACK_TABLE_PAGE_SIZE);
+        }
+      },
+      { root: null, rootMargin: '320px' },
+    );
+    obs.observe(moreWrap);
+    state.trackTableObserver = obs;
+  }
 }
 
 async function downloadSingleTrack(trackId, btn) {
@@ -2400,7 +2505,7 @@ function renderDiscoverView() {
     <div class="discover-page">
       <div class="discover-hero">
         <h1>Поиск и добавление музыки</h1>
-        <p>Ищите треки на YouTube и SoundCloud или импортируйте музыку по любой ссылке — Spotify, YouTube, SoundCloud, Bandcamp и других сайтов.</p>
+        <p>Ищите треки на YouTube и SoundCloud или импортируйте плейлисты и треки любого размера по ссылке — Яндекс Музыка, Spotify, YouTube, SoundCloud, Bandcamp и другие сайты.</p>
       </div>
 
       <div class="glass-card">
@@ -2423,7 +2528,7 @@ function renderDiscoverView() {
           <h2>Импорт по ссылке с любого сайта</h2>
         </div>
         <div class="input-row" style="margin-bottom:10px">
-          <input class="text-input grow" id="importUrlInput" value="${esc(state.importForm.url)}" placeholder="Ссылка из Spotify, YouTube, SoundCloud, Bandcamp или аудиоссылка..." />
+          <input class="text-input grow" id="importUrlInput" value="${esc(state.importForm.url)}" placeholder="Ссылка из Яндекс Музыки, Spotify, YouTube, SoundCloud, Bandcamp..." />
           <select class="select-input" id="importUrlPlaylistSelect">
             <option value="" ${selectedPl === '' ? 'selected' : ''}>Новый плейлист по ссылке</option>
             ${plOptions}
@@ -3151,7 +3256,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row">
           <div>
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.2')})</div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.3')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
@@ -3290,7 +3395,7 @@ async function openSettingsModal(initialTab = 'appearance') {
             }
             instBtn.classList.remove('hidden');
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.2'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.3'}`;
             instBtn.classList.add('hidden');
           }
         } catch (err) {

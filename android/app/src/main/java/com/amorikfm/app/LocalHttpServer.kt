@@ -202,7 +202,7 @@ class LocalHttpServer(
                         JSONObject()
                             .put("ok", true)
                             .put("app", "AmorikFM")
-                            .put("version", "2.1.2")
+                            .put("version", "2.1.3")
                             .put("ytdlp", true)
                             .put("ffmpeg", true)
                             .put("track_count", tracks.length())
@@ -800,6 +800,26 @@ class LocalHttpServer(
     ): JSONArray {
         if (entries.isEmpty()) return JSONArray()
         val total = entries.size.coerceAtLeast(1)
+        if (entries.size > 40) {
+            val out = JSONArray()
+            var doneCnt = 0
+            for (chunk in entries.chunked(400)) {
+                val inserted = db.bulkImportTracksToPlaylist(playlistId, chunk)
+                for (k in 0 until inserted.length()) out.put(inserted.getJSONObject(k))
+                doneCnt += chunk.size
+                val lastItem = chunk.last()
+                job?.let { j ->
+                    synchronized(j) {
+                        j.completed = doneCnt
+                        j.currentTrack = "${lastItem.artist} — ${lastItem.title}"
+                        j.percent = (25 + ((doneCnt * 70) / total)).coerceAtMost(95)
+                        j.statusText = "Импорт треков: $doneCnt из $total"
+                    }
+                }
+            }
+            return out
+        }
+
         val workers = minOf(6, entries.size)
         val exec = Executors.newFixedThreadPool(workers)
         val latch = CountDownLatch(entries.size)
@@ -1077,7 +1097,7 @@ class LocalHttpServer(
     }
 
     private fun checkGithubUpdate(): JSONObject {
-        val curVer = "2.1.2"
+        val curVer = "2.1.3"
         val client = OkHttpDownloader.getInstance().client
         runCatching {
             val req = Request.Builder()
@@ -1146,7 +1166,7 @@ class LocalHttpServer(
         val dlClient = OkHttpDownloader.getInstance().client.newBuilder()
             .readTimeout(180, TimeUnit.SECONDS)
             .build()
-        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.2").build()
+        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.3").build()
         dlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Ошибка скачивания APK (HTTP ${resp.code})")
             resp.body?.byteStream()?.use { inp ->

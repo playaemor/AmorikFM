@@ -15,7 +15,7 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::config::{set_windows_autostart, CustomColors};
-use crate::db::{ProfileSnapshot, TrackDto};
+use crate::db::{BulkTrackInsert, ProfileSnapshot, TrackDto};
 use crate::error::AppError;
 use crate::media::{classify_url, mime_for_path, parse_import_text, sha16, MediaEntry, StreamTarget};
 use crate::AppState;
@@ -1505,7 +1505,56 @@ async fn import_entries_concurrent(
     auto_cache: bool,
     job_id: Option<&str>,
 ) -> Result<Vec<TrackDto>, AppError> {
-    let total = entries.len().max(1);
+    let total = entries.len();
+    if total > 40 {
+        let mut all_out = Vec::with_capacity(total);
+        let total_denom = total.max(1);
+        for chunk in entries.chunks(500) {
+            let last_preview = chunk
+                .last()
+                .map(|item| format!("{} — {}", item.artist, item.title));
+            let batch: Vec<BulkTrackInsert> = chunk
+                .iter()
+                .map(|item| BulkTrackInsert {
+                    title: item.title.clone(),
+                    artist: item.artist.clone(),
+                    duration_ms: item.duration_ms,
+                    source_type: item.platform.clone(),
+                    source_url: item.source_url.clone(),
+                    source_id: if item.source_id.is_empty() {
+                        None
+                    } else {
+                        Some(item.source_id.clone())
+                    },
+                    source_title: if item.source_title.is_empty() {
+                        None
+                    } else {
+                        Some(item.source_title.clone())
+                    },
+                    cover_file: None,
+                    cover_remote_url: item.thumbnail.clone(),
+                    spotify_id: item.spotify_id.clone(),
+                })
+                .collect();
+            let inserted = state
+                .db
+                .bulk_import_tracks_to_playlist(playlist_id, batch)
+                .await?;
+            all_out.extend(inserted);
+            let done_cnt = all_out.len();
+            let pct = (25 + ((done_cnt * 70) / total_denom)).min(95) as u8;
+            update_import_job(state, job_id, |j| {
+                j.completed = done_cnt;
+                j.current_track = last_preview;
+                j.percent = pct;
+                j.status_text = format!("Импорт треков: {done_cnt} из {total_denom}");
+            })
+            .await;
+        }
+        return Ok(all_out);
+    }
+
+    let total = total.max(1);
     let sem = Arc::new(Semaphore::new(8));
     let mut handles = Vec::with_capacity(entries.len());
     for (idx, item) in entries.into_iter().enumerate() {

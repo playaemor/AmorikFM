@@ -2,7 +2,7 @@ use image::imageops::FilterType;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -110,7 +110,7 @@ impl MediaService {
     pub fn new(paths: AppPaths, db: Database) -> Self {
         let http = Client::builder()
             .user_agent(UA)
-            .timeout(std::time::Duration::from_secs(25))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -309,18 +309,23 @@ impl MediaService {
         if kind == "spotify_track" || kind == "spotify_playlist" {
             return self.inspect_spotify_embed(clean, kind).await;
         }
+        if kind.starts_with("yandex_") {
+            return self.inspect_yandex_url(clean, kind).await;
+        }
 
         if let Some(direct) = self.try_inspect_direct_audio(clean).await {
             return Ok(direct);
         }
 
+        let is_single_hint = kind == "youtube_track" || kind == "soundcloud_track";
         let mut args = vec!["--dump-single-json".to_string(), "--flat-playlist".to_string()];
-        if kind == "youtube_track" || kind == "soundcloud_track" {
+        if is_single_hint {
             args.push("--no-playlist".to_string());
         }
         args.push(clean.to_string());
 
-        match self.run_ytdlp(&args, 60).await {
+        let timeout_s = if is_single_hint { 60 } else { 300 };
+        match self.run_ytdlp(&args, timeout_s).await {
             Ok(raw) => {
                 let data: Value = serde_json::from_str(&raw)?;
                 let hint = infer_platform_from_url_and_json(clean, Some(&data));
@@ -575,6 +580,20 @@ impl MediaService {
         let entity_id = parts[1];
         let embed_url = format!("https://open.spotify.com/embed/{entity_type}/{entity_id}");
         let payload = self.fetch_spotify_next_data(&embed_url).await?;
+        let access_token = payload["props"]["pageProps"]["state"]["settings"]["session"]["accessToken"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if kind == "spotify_playlist" && entity_type == "playlist" && !access_token.is_empty() {
+            if let Ok(full_pl) = self.fetch_spotify_playlist_pathfinder(entity_id, &access_token).await {
+                if !full_pl.items.is_empty() {
+                    return Ok(full_pl);
+                }
+            }
+        }
+
         let entity = &payload["props"]["pageProps"]["state"]["data"]["entity"];
         if entity.is_null() {
             return Err(AppError::bad_gateway(
@@ -638,7 +657,9 @@ impl MediaService {
             ));
         }
 
-        // Concurrently fetch per-track artwork from Spotify oEmbed / embed (never fall back to playlist cover)
+        // Only pre-fetch individual oEmbed covers on embed fallback for small lists;
+        // Pathfinder playlist fetches already include album artwork for all tracks up to 10,000+.
+        let fetch_thumbs_upfront = raw_tracks.len() <= 50;
         let sem = Arc::new(Semaphore::new(8));
         let mut handles = Vec::with_capacity(raw_tracks.len());
         for (idx, t) in raw_tracks.into_iter().enumerate() {
@@ -652,7 +673,7 @@ impl MediaService {
                 let duration_ms = t["duration"].as_i64().unwrap_or(0);
 
                 let mut thumb = None;
-                if !tid.is_empty() {
+                if fetch_thumbs_upfront && !tid.is_empty() {
                     if let Ok(_permit) = permit_sem.acquire().await {
                         if let Ok(t_thumb) = me.fetch_spotify_track_thumb(&tid).await {
                             thumb = t_thumb;
@@ -696,6 +717,457 @@ impl MediaService {
             cover_url: cover,
             items,
         })
+    }
+
+    async fn fetch_spotify_pathfinder_page(
+        &self,
+        playlist_id: &str,
+        token: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, AppError> {
+        let body = json!({
+            "variables": {
+                "uri": format!("spotify:playlist:{playlist_id}"),
+                "offset": offset,
+                "limit": limit,
+                "enableWatchFeedEntrypoint": false
+            },
+            "operationName": "fetchPlaylist",
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": "7982b11e21535cd2594badc40030b745671b61a1fa66766e569d45e6364f3422"
+                }
+            }
+        });
+        let resp = self
+            .http
+            .post("https://api-partner.spotify.com/pathfinder/v2/query")
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(reqwest::header::USER_AGENT, "AmorikFM/2.1.3")
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::bad_gateway(format!(
+                "Spotify Pathfinder HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(resp.json::<Value>().await?)
+    }
+
+    async fn fetch_spotify_playlist_pathfinder(
+        &self,
+        playlist_id: &str,
+        token: &str,
+    ) -> Result<InspectResponse, AppError> {
+        const PAGE_SIZE: usize = 1000;
+        let first = self
+            .fetch_spotify_pathfinder_page(playlist_id, token, 0, PAGE_SIZE)
+            .await?;
+        let pv2 = &first["data"]["playlistV2"];
+        if pv2.is_null() {
+            return Err(AppError::bad_gateway("Spotify Pathfinder: empty playlistV2"));
+        }
+        let pl_title = clean_nbsp(pv2["name"].as_str().unwrap_or("Плейлист Spotify"));
+        let pl_author = clean_nbsp(
+            pv2["ownerV2"]["data"]["name"]
+                .as_str()
+                .unwrap_or("Spotify"),
+        );
+        let cover_url = pv2["images"]["items"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|it| it["sources"].as_array())
+            .and_then(|srcs| srcs.last().or_else(|| srcs.first()))
+            .and_then(|s| s["url"].as_str())
+            .map(String::from);
+
+        let content = &pv2["content"];
+        let total = content["totalCount"].as_u64().unwrap_or(0) as usize;
+        let mut all_pages: Vec<(usize, Vec<MediaEntry>)> = Vec::new();
+        all_pages.push((0, parse_pathfinder_playlist_items(&content["items"])));
+
+        if total > PAGE_SIZE {
+            let sem = Arc::new(Semaphore::new(4));
+            let mut handles = Vec::new();
+            let mut off = PAGE_SIZE;
+            while off < total {
+                let me = self.clone();
+                let pid = playlist_id.to_string();
+                let tok = token.to_string();
+                let p_sem = sem.clone();
+                let cur_off = off;
+                handles.push(tokio::spawn(async move {
+                    let _permit = p_sem.acquire().await.ok();
+                    let page_val = me
+                        .fetch_spotify_pathfinder_page(&pid, &tok, cur_off, PAGE_SIZE)
+                        .await?;
+                    let items = parse_pathfinder_playlist_items(
+                        &page_val["data"]["playlistV2"]["content"]["items"],
+                    );
+                    Ok::<(usize, Vec<MediaEntry>), AppError>((cur_off, items))
+                }));
+                off += PAGE_SIZE;
+            }
+            for h in handles {
+                if let Ok(Ok(pair)) = h.await {
+                    all_pages.push(pair);
+                }
+            }
+        }
+
+        all_pages.sort_by_key(|(off, _)| *off);
+        let items: Vec<MediaEntry> = all_pages.into_iter().flat_map(|(_, v)| v).collect();
+        Ok(InspectResponse {
+            kind: "playlist".to_string(),
+            platform: "spotify_import".to_string(),
+            title: pl_title,
+            author: pl_author,
+            cover_url,
+            items,
+        })
+    }
+
+    async fn inspect_yandex_url(&self, raw_url: &str, kind: &str) -> Result<InspectResponse, AppError> {
+        let parsed = Url::parse(raw_url).map_err(|_| AppError::bad_request("Некорректная ссылка Яндекс Музыки"))?;
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+
+        match kind {
+            "yandex_track" => {
+                let tid = segments
+                    .iter()
+                    .position(|s| *s == "track")
+                    .and_then(|i| segments.get(i + 1))
+                    .copied()
+                    .ok_or_else(|| AppError::bad_request("Не найден ID трека Яндекс Музыки"))?;
+                let api_url = format!("https://api.music.yandex.net/tracks/{tid}");
+                let val = self.fetch_yandex_json(&api_url).await?;
+                let arr = val["result"]
+                    .as_array()
+                    .ok_or_else(|| AppError::bad_gateway("Яндекс Музыка: трек не найден"))?;
+                let entry = arr
+                    .first()
+                    .and_then(yandex_track_to_entry)
+                    .ok_or_else(|| AppError::bad_gateway("Не удалось прочитать трек Яндекс Музыки"))?;
+                Ok(InspectResponse {
+                    kind: "track".to_string(),
+                    platform: "yandex_import".to_string(),
+                    title: entry.title.clone(),
+                    author: entry.artist.clone(),
+                    cover_url: entry.thumbnail.clone(),
+                    items: vec![entry],
+                })
+            }
+            "yandex_album" => {
+                let aid = segments
+                    .iter()
+                    .position(|s| *s == "album")
+                    .and_then(|i| segments.get(i + 1))
+                    .copied()
+                    .ok_or_else(|| AppError::bad_request("Не найден ID альбома Яндекс Музыки"))?;
+                let api_url = format!("https://api.music.yandex.net/albums/{aid}/with-tracks");
+                let val = self.fetch_yandex_json(&api_url).await?;
+                let res = &val["result"];
+                let title = clean_nbsp(res["title"].as_str().unwrap_or("Альбом Яндекс Музыки"));
+                let author = res["artists"]
+                    .as_array()
+                    .and_then(|a| {
+                        let names: Vec<String> = a
+                            .iter()
+                            .filter_map(|x| x["name"].as_str().map(clean_nbsp))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if names.is_empty() { None } else { Some(names.join(", ")) }
+                    })
+                    .unwrap_or_else(|| "Яндекс Музыка".to_string());
+                let cover = res["coverUri"]
+                    .as_str()
+                    .or_else(|| res["ogImage"].as_str())
+                    .map(|u| yandex_cover_url(u, "600x600"));
+                let mut items = Vec::new();
+                if let Some(vols) = res["volumes"].as_array() {
+                    for vol in vols {
+                        if let Some(trs) = vol.as_array() {
+                            for tr in trs {
+                                if let Some(e) = yandex_track_to_entry(tr) {
+                                    items.push(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    return Err(AppError::bad_gateway("В альбоме Яндекс Музыки нет доступных треков"));
+                }
+                Ok(InspectResponse {
+                    kind: "playlist".to_string(),
+                    platform: "yandex_import".to_string(),
+                    title,
+                    author,
+                    cover_url: cover,
+                    items,
+                })
+            }
+            "yandex_artist" => {
+                let art_id = segments
+                    .iter()
+                    .position(|s| *s == "artist")
+                    .and_then(|i| segments.get(i + 1))
+                    .copied()
+                    .ok_or_else(|| AppError::bad_request("Не найден ID исполнителя Яндекс Музыки"))?;
+                let brief = self
+                    .fetch_yandex_json(&format!("https://api.music.yandex.net/artists/{art_id}/brief-info"))
+                    .await
+                    .ok();
+                let artist_name = brief
+                    .as_ref()
+                    .and_then(|b| b["result"]["artist"]["name"].as_str())
+                    .map(clean_nbsp)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Исполнитель Яндекс Музыки".to_string());
+                let cover = brief
+                    .as_ref()
+                    .and_then(|b| b["result"]["artist"]["cover"]["uri"].as_str())
+                    .map(|u| yandex_cover_url(u, "600x600"));
+
+                let mut items = Vec::new();
+                let mut page = 0usize;
+                let page_size = 200usize;
+                loop {
+                    let page_url = format!(
+                        "https://api.music.yandex.net/artists/{art_id}/tracks?page={page}&page-size={page_size}"
+                    );
+                    let pval = self.fetch_yandex_json(&page_url).await?;
+                    let res = &pval["result"];
+                    let arr = res["tracks"].as_array().cloned().unwrap_or_default();
+                    let count_in_page = arr.len();
+                    for tr in arr {
+                        if let Some(e) = yandex_track_to_entry(&tr) {
+                            items.push(e);
+                        }
+                    }
+                    let total = res["pager"]["total"].as_u64().unwrap_or(0) as usize;
+                    if count_in_page == 0 || items.len() >= total || items.len() >= 25000 {
+                        break;
+                    }
+                    page += 1;
+                }
+                if items.is_empty() {
+                    return Err(AppError::bad_gateway("Треки исполнителя не найдены"));
+                }
+                Ok(InspectResponse {
+                    kind: "playlist".to_string(),
+                    platform: "yandex_import".to_string(),
+                    title: artist_name.clone(),
+                    author: artist_name,
+                    cover_url: cover,
+                    items,
+                })
+            }
+            _ => {
+                // yandex_playlist: supports /users/{owner}/playlists/{kind} and /playlists/{uuid_or_lk}
+                let api_url = if let (Some(u_pos), Some(p_pos)) = (
+                    segments.iter().position(|s| *s == "users"),
+                    segments.iter().position(|s| *s == "playlists" || *s == "playlist"),
+                ) {
+                    let owner = segments.get(u_pos + 1).copied().unwrap_or("");
+                    let kind_id = segments.get(p_pos + 1).copied().unwrap_or("");
+                    if owner.is_empty() || kind_id.is_empty() {
+                        return Err(AppError::bad_request("Некорректная ссылка на плейлист Яндекс Музыки"));
+                    }
+                    format!("https://api.music.yandex.net/users/{owner}/playlists/{kind_id}")
+                } else if let Some(p_pos) = segments.iter().position(|s| *s == "playlists" || *s == "playlist") {
+                    let uuid = segments.get(p_pos + 1).copied().unwrap_or("");
+                    if uuid.is_empty() {
+                        return Err(AppError::bad_request("Некорректная ссылка на плейлист Яндекс Музыки"));
+                    }
+                    format!("https://api.music.yandex.net/playlist/{uuid}")
+                } else {
+                    return Err(AppError::bad_request("Не удалось разобрать ссылку Яндекс Музыки"));
+                };
+
+                let val = match self.fetch_yandex_json(&api_url).await {
+                    Ok(v) => v,
+                    Err(first_err) => {
+                        if let Some(resolved_api) = self.resolve_yandex_short_playlist(raw_url).await {
+                            self.fetch_yandex_json(&resolved_api).await?
+                        } else {
+                            return Err(first_err);
+                        }
+                    }
+                };
+                let res = &val["result"];
+                if res.is_null() {
+                    return Err(AppError::bad_gateway(
+                        "Плейлист Яндекс Музыки не найден или закрыт настройками приватности",
+                    ));
+                }
+                let pl_title = clean_nbsp(res["title"].as_str().unwrap_or("Плейлист Яндекс Музыки"));
+                let pl_author = clean_nbsp(
+                    res["owner"]["name"]
+                        .as_str()
+                        .or_else(|| res["owner"]["login"].as_str())
+                        .unwrap_or("Яндекс Музыка"),
+                );
+                let cover = res["cover"]["uri"]
+                    .as_str()
+                    .or_else(|| res["ogImage"].as_str())
+                    .or_else(|| {
+                        res["cover"]["itemsUri"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                    })
+                    .map(|u| yandex_cover_url(u, "600x600"));
+
+                let raw_tracks = res["tracks"].as_array().cloned().unwrap_or_default();
+                let mut missing_ids: Vec<String> = Vec::new();
+                for item in &raw_tracks {
+                    if item["track"].is_null() || item["track"]["title"].is_null() {
+                        if let Some(id_val) = item["id"].as_i64().map(|n| n.to_string()).or_else(|| item["id"].as_str().map(String::from)) {
+                            if !id_val.is_empty() {
+                                missing_ids.push(id_val);
+                            }
+                        }
+                    }
+                }
+
+                let fetched_map = if !missing_ids.is_empty() {
+                    self.fetch_yandex_tracks_batch(&missing_ids).await
+                } else {
+                    HashMap::new()
+                };
+
+                let mut items = Vec::with_capacity(raw_tracks.len());
+                for item in &raw_tracks {
+                    let tr_val = if !item["track"].is_null() && !item["track"]["title"].is_null() {
+                        Some(&item["track"])
+                    } else {
+                        let id_key = item["id"]
+                            .as_i64()
+                            .map(|n| n.to_string())
+                            .or_else(|| item["id"].as_str().map(String::from));
+                        id_key.as_deref().and_then(|k| fetched_map.get(k))
+                    };
+                    if let Some(t) = tr_val {
+                        if let Some(entry) = yandex_track_to_entry(t) {
+                            items.push(entry);
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    return Err(AppError::bad_gateway(
+                        "В плейлисте Яндекс Музыки нет треков или доступ ограничен",
+                    ));
+                }
+                Ok(InspectResponse {
+                    kind: "playlist".to_string(),
+                    platform: "yandex_import".to_string(),
+                    title: pl_title,
+                    author: pl_author,
+                    cover_url: cover,
+                    items,
+                })
+            }
+        }
+    }
+
+    async fn fetch_yandex_json(&self, url: &str) -> Result<Value, AppError> {
+        let resp = self
+            .http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, "AmorikFM/2.1.3")
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::bad_gateway(format!(
+                "Яндекс Музыка вернула ошибку ({}) — проверьте, что плейлист публичный",
+                resp.status()
+            )));
+        }
+        Ok(resp.json::<Value>().await?)
+    }
+
+    async fn resolve_yandex_short_playlist(&self, raw_url: &str) -> Option<String> {
+        let resp = self
+            .http
+            .get(raw_url)
+            .header(reqwest::header::USER_AGENT, UA)
+            .send()
+            .await
+            .ok()?;
+        let final_url = resp.url().clone();
+        let segs: Vec<&str> = final_url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if let (Some(u), Some(p)) = (
+            segs.iter().position(|s| *s == "users"),
+            segs.iter().position(|s| *s == "playlists"),
+        ) {
+            if let (Some(owner), Some(kind)) = (segs.get(u + 1), segs.get(p + 1)) {
+                return Some(format!("https://api.music.yandex.net/users/{owner}/playlists/{kind}"));
+            }
+        }
+        let html = resp.text().await.ok()?;
+        static RE_UUID: OnceLock<Regex> = OnceLock::new();
+        let re_uuid = RE_UUID.get_or_init(|| {
+            Regex::new(r#""playlistUuid"\s*:\s*"([^"]+)""#).unwrap()
+        });
+        if let Some(uuid) = re_uuid.captures(&html).and_then(|c| c.get(1)).map(|m| m.as_str()) {
+            if !uuid.is_empty() && !uuid.starts_with("lk.") {
+                return Some(format!("https://api.music.yandex.net/playlist/{uuid}"));
+            }
+        }
+        None
+    }
+
+    async fn fetch_yandex_tracks_batch(&self, ids: &[String]) -> HashMap<String, Value> {
+        let mut map = HashMap::with_capacity(ids.len());
+        let sem = Arc::new(Semaphore::new(4));
+        let mut handles = Vec::new();
+        for chunk in ids.chunks(400) {
+            let me = self.clone();
+            let p_sem = sem.clone();
+            let ids_param = chunk.join(",");
+            handles.push(tokio::spawn(async move {
+                let _permit = p_sem.acquire().await.ok();
+                let resp = me
+                    .http
+                    .post("https://api.music.yandex.net/tracks")
+                    .header(reqwest::header::USER_AGENT, "AmorikFM/2.1.3")
+                    .form(&[("track-ids", ids_param.as_str())])
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let val = resp.json::<Value>().await.ok()?;
+                Some(val["result"].as_array().cloned().unwrap_or_default())
+            }));
+        }
+        for h in handles {
+            if let Ok(Some(arr)) = h.await {
+                for t in arr {
+                    if let Some(id_key) = t["id"]
+                        .as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| t["id"].as_str().map(String::from))
+                    {
+                        map.insert(id_key, t);
+                    }
+                }
+            }
+        }
+        map
     }
 
     async fn fetch_spotify_next_data(&self, embed_url: &str) -> Result<Value, AppError> {
@@ -1745,6 +2217,21 @@ pub fn classify_url(url: &str) -> &'static str {
         }
         return "unknown";
     }
+    if host.contains("music.yandex.") {
+        if path.contains("/playlist") {
+            return "yandex_playlist";
+        }
+        if path.contains("/track/") {
+            return "yandex_track";
+        }
+        if path.contains("/album/") {
+            return "yandex_album";
+        }
+        if path.contains("/artist/") {
+            return "yandex_artist";
+        }
+        return "yandex_playlist";
+    }
     if host.contains("youtu.be") || host.contains("youtube.com") {
         let is_pl_list = list_val
             .as_deref()
@@ -1788,9 +2275,169 @@ fn infer_platform_from_url_and_json(raw_url: &str, data: Option<&Value>) -> &'st
         "vk"
     } else if ie.contains("tiktok") || low.contains("tiktok.com") {
         "tiktok"
+    } else if low.contains("music.yandex.") {
+        "yandex_import"
     } else {
         "web"
     }
+}
+
+fn parse_pathfinder_playlist_items(arr: &Value) -> Vec<MediaEntry> {
+    let mut out = Vec::new();
+    let Some(items) = arr.as_array() else {
+        return out;
+    };
+    for it in items {
+        let data = &it["itemV2"]["data"];
+        let uri = data["uri"]
+            .as_str()
+            .or_else(|| it["itemV3"]["data"]["uri"].as_str())
+            .unwrap_or_default();
+        let tid = uri.split(':').last().unwrap_or_default().to_string();
+        let raw_name = data["name"]
+            .as_str()
+            .or_else(|| it["itemV3"]["data"]["identityTrait"]["name"].as_str())
+            .unwrap_or_default();
+        let title = clean_nbsp(raw_name);
+        if title.is_empty() {
+            continue;
+        }
+        let mut artists_vec: Vec<String> = Vec::new();
+        if let Some(a_arr) = data["artists"]["items"].as_array() {
+            for a in a_arr {
+                if let Some(n) = a["profile"]["name"].as_str() {
+                    let cn = clean_nbsp(n);
+                    if !cn.is_empty() {
+                        artists_vec.push(cn);
+                    }
+                }
+            }
+        }
+        if artists_vec.is_empty() {
+            if let Some(c_arr) = it["itemV3"]["data"]["identityTrait"]["contributors"]["items"].as_array() {
+                for c in c_arr {
+                    if let Some(n) = c["name"].as_str() {
+                        let cn = clean_nbsp(n);
+                        if !cn.is_empty() {
+                            artists_vec.push(cn);
+                        }
+                    }
+                }
+            }
+        }
+        let artist = if artists_vec.is_empty() {
+            "Spotify".to_string()
+        } else {
+            artists_vec.join(", ")
+        };
+        let duration_ms = data["trackDuration"]["totalMilliseconds"]
+            .as_i64()
+            .or_else(|| {
+                it["itemV3"]["data"]["consumptionExperienceTrait"]["duration"]["seconds"]
+                    .as_i64()
+                    .map(|s| s * 1000)
+            })
+            .unwrap_or(0);
+        let thumbnail = data["albumOfTrack"]["coverArt"]["sources"]
+            .as_array()
+            .and_then(|srcs| srcs.iter().max_by_key(|s| s["width"].as_i64().unwrap_or(0)).or_else(|| srcs.first()))
+            .and_then(|s| s["url"].as_str())
+            .map(String::from);
+
+        out.push(MediaEntry {
+            platform: "spotify_import".to_string(),
+            source_id: tid.clone(),
+            source_url: None,
+            source_title: title.clone(),
+            uploader: artist.clone(),
+            title,
+            artist,
+            duration_ms,
+            thumbnail,
+            spotify_id: if tid.is_empty() { None } else { Some(tid) },
+            view_count: 0,
+            description: String::new(),
+        });
+    }
+    out
+}
+
+fn yandex_cover_url(raw_uri: &str, size: &str) -> String {
+    let trimmed = raw_uri.trim();
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{}", trimmed.trim_start_matches('/'))
+    };
+    if with_scheme.contains("%%") {
+        with_scheme.replace("%%", size)
+    } else {
+        with_scheme
+    }
+}
+
+fn yandex_track_to_entry(t: &Value) -> Option<MediaEntry> {
+    let base_title = clean_nbsp(t["title"].as_str().unwrap_or_default());
+    if base_title.is_empty() {
+        return None;
+    }
+    let version = clean_nbsp(t["version"].as_str().unwrap_or_default());
+    let title = if !version.is_empty() && !base_title.to_lowercase().contains(&version.to_lowercase()) {
+        format!("{base_title} ({version})")
+    } else {
+        base_title
+    };
+    let mut artist_names = Vec::new();
+    if let Some(arr) = t["artists"].as_array() {
+        for a in arr {
+            if let Some(n) = a["name"].as_str() {
+                let cn = clean_nbsp(n);
+                if !cn.is_empty() {
+                    artist_names.push(cn);
+                }
+            }
+        }
+    }
+    let artist = if artist_names.is_empty() {
+        "Неизвестный исполнитель".to_string()
+    } else {
+        artist_names.join(", ")
+    };
+    let duration_ms = t["durationMs"].as_i64().unwrap_or(0);
+    let id_str = t["id"]
+        .as_i64()
+        .map(|n| n.to_string())
+        .or_else(|| t["id"].as_str().map(String::from))
+        .unwrap_or_default();
+    let cover_uri = t["coverUri"]
+        .as_str()
+        .or_else(|| t["ogImage"].as_str())
+        .or_else(|| {
+            t["albums"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|alb| alb["coverUri"].as_str())
+        });
+    let thumbnail = cover_uri.map(|u| yandex_cover_url(u, "400x400"));
+
+    Some(MediaEntry {
+        platform: "yandex_import".to_string(),
+        source_id: if id_str.is_empty() {
+            String::new()
+        } else {
+            format!("ym_{id_str}")
+        },
+        source_url: None,
+        source_title: title.clone(),
+        uploader: artist.clone(),
+        title,
+        artist,
+        duration_ms,
+        thumbnail,
+        spotify_id: None,
+        view_count: 0,
+        description: String::new(),
+    })
 }
 
 pub fn is_youtube_url(url: &str) -> bool {

@@ -1073,10 +1073,25 @@ body.has-backdrop .hero-header {
   border: 1px solid rgba(29, 160, 195, 0.28);
 }
 
+.badge-ym {
+  background: rgba(255, 204, 0, 0.15);
+  color: #ffd84d;
+  border: 1px solid rgba(255, 204, 0, 0.34);
+}
+
 .badge-web {
   background: rgba(168, 85, 247, 0.15);
   color: #c79cff;
   border: 1px solid rgba(168, 85, 247, 0.28);
+}
+
+.track-table-more {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 8px 10px;
 }
 
 .track-actions-col {

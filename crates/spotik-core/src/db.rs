@@ -8,6 +8,20 @@ use std::sync::{Arc, Mutex};
 use crate::config::{AppPaths, CustomColors};
 use crate::error::AppError;
 
+#[derive(Debug, Clone)]
+pub struct BulkTrackInsert {
+    pub title: String,
+    pub artist: String,
+    pub duration_ms: i64,
+    pub source_type: String,
+    pub source_url: Option<String>,
+    pub source_id: Option<String>,
+    pub source_title: Option<String>,
+    pub cover_file: Option<String>,
+    pub cover_remote_url: Option<String>,
+    pub spotify_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfileTrack {
@@ -271,6 +285,10 @@ impl Database {
                 ON playlist_tracks(playlist_id, position);
             CREATE INDEX IF NOT EXISTS idx_tracks_source
                 ON tracks(source_type, source_id);
+            CREATE INDEX IF NOT EXISTS idx_tracks_source_url
+                ON tracks(source_url);
+            CREATE INDEX IF NOT EXISTS idx_tracks_spotify_id
+                ON tracks(spotify_id);
             ",
         )?;
 
@@ -472,11 +490,26 @@ impl Database {
     ) -> Result<TrackDto, AppError> {
         self.call(move |conn, paths| {
             if let Some(ref sid) = source_id {
-                if source_type == "youtube" || source_type == "soundcloud" {
+                if source_type == "youtube" || source_type == "soundcloud" || source_type == "yandex_import" {
                     let existing: Option<i64> = conn
                         .query_row(
                             "SELECT id FROM tracks WHERE source_type = ?1 AND source_id = ?2",
                             params![source_type, sid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(id) = existing {
+                        return get_track_sync(conn, paths, id)?
+                            .ok_or_else(|| AppError::internal("Track disappeared"));
+                    }
+                }
+            }
+            if let Some(ref su) = source_url {
+                if !su.trim().is_empty() {
+                    let existing: Option<i64> = conn
+                        .query_row(
+                            "SELECT id FROM tracks WHERE source_url = ?1",
+                            [su.trim()],
                             |r| r.get(0),
                         )
                         .optional()?;
@@ -537,6 +570,119 @@ impl Database {
             let id = conn.last_insert_rowid();
             get_track_sync(conn, paths, id)?
                 .ok_or_else(|| AppError::internal("Failed to load created track"))
+        })
+        .await
+    }
+
+    pub async fn bulk_import_tracks_to_playlist(
+        &self,
+        playlist_id: Option<i64>,
+        items: Vec<BulkTrackInsert>,
+    ) -> Result<Vec<TrackDto>, AppError> {
+        self.call(move |conn, paths| {
+            let tx = conn.unchecked_transaction()?;
+            let now = utc_now();
+            let mut next_pos: i64 = if let Some(pl_id) = playlist_id {
+                tx.query_row(
+                    "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?1",
+                    [pl_id],
+                    |r| r.get(0),
+                )?
+            } else {
+                0
+            };
+
+            let mut out = Vec::with_capacity(items.len());
+            {
+                let mut stmt_by_url = tx.prepare_cached("SELECT id FROM tracks WHERE source_url = ?1")?;
+                let mut stmt_by_src = tx.prepare_cached("SELECT id FROM tracks WHERE source_type = ?1 AND source_id = ?2")?;
+                let mut stmt_by_sp = tx.prepare_cached("SELECT id FROM tracks WHERE spotify_id = ?1")?;
+                let mut stmt_ins_tr = tx.prepare_cached(
+                    "INSERT INTO tracks (title, artist, duration_ms, source_type, source_url, source_id, source_title, spotify_id, cover_file, cover_remote_url, added_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )?;
+                let mut stmt_upd_cov = tx.prepare_cached(
+                    "UPDATE tracks SET cover_remote_url = COALESCE(cover_remote_url, ?1) WHERE id = ?2",
+                )?;
+                let mut stmt_ins_pt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut stmt_get_tr = tx.prepare_cached("SELECT * FROM tracks WHERE id = ?1")?;
+
+                for item in items {
+                    let mut track_id: Option<i64> = None;
+                    if let Some(ref su) = item.source_url {
+                        if !su.trim().is_empty() {
+                            track_id = stmt_by_url.query_row([su.trim()], |r| r.get(0)).optional()?;
+                        }
+                    }
+                    if track_id.is_none() {
+                        if let Some(ref sid) = item.source_id {
+                            if !sid.is_empty()
+                                && (item.source_type == "youtube"
+                                    || item.source_type == "soundcloud"
+                                    || item.source_type == "yandex_import")
+                            {
+                                track_id = stmt_by_src
+                                    .query_row(params![item.source_type, sid], |r| r.get(0))
+                                    .optional()?;
+                            }
+                        }
+                    }
+                    if track_id.is_none() {
+                        if let Some(ref sp) = item.spotify_id {
+                            if !sp.trim().is_empty() {
+                                track_id = stmt_by_sp.query_row([sp.trim()], |r| r.get(0)).optional()?;
+                            }
+                        }
+                    }
+
+                    let tid = if let Some(existing_id) = track_id {
+                        if item.cover_remote_url.is_some() {
+                            let _ = stmt_upd_cov.execute(params![item.cover_remote_url, existing_id]);
+                        }
+                        existing_id
+                    } else {
+                        let clean_title = if item.title.trim().is_empty() {
+                            "Без названия"
+                        } else {
+                            item.title.trim()
+                        };
+                        let clean_artist = if item.artist.trim().is_empty() {
+                            "Неизвестный исполнитель"
+                        } else {
+                            item.artist.trim()
+                        };
+                        stmt_ins_tr.execute(params![
+                            clean_title,
+                            clean_artist,
+                            item.duration_ms.max(0),
+                            item.source_type,
+                            item.source_url,
+                            item.source_id,
+                            item.source_title,
+                            item.spotify_id,
+                            item.cover_file,
+                            item.cover_remote_url,
+                            now,
+                        ])?;
+                        tx.last_insert_rowid()
+                    };
+
+                    if let Some(pl_id) = playlist_id {
+                        let inserted = stmt_ins_pt.execute(params![pl_id, tid, next_pos, now])?;
+                        if inserted > 0 {
+                            next_pos += 1;
+                        }
+                    }
+
+                    if let Some(dto) = stmt_get_tr.query_row([tid], |r| Ok(row_to_track(r, paths, None))).optional()? {
+                        out.push(dto);
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(out)
         })
         .await
     }
@@ -999,6 +1145,8 @@ fn ensure_extra_columns(conn: &Connection) -> Result<(), AppError> {
         "UPDATE playlists SET description = '' WHERE description LIKE 'Импортировано (%)' OR description LIKE '%(spotify_import)%'",
         [],
     );
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_source_url ON tracks(source_url)", []);
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_spotify_id ON tracks(spotify_id)", []);
     Ok(())
 }
 
