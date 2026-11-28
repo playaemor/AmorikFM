@@ -2055,7 +2055,19 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
         .unwrap_or(crate::config::APP_VERSION)
         .trim_start_matches('v')
         .to_string();
-    let dl_url = val["windows_installer_url"].as_str().map(String::from);
+    let mut dl_url = val["windows_installer_url"].as_str().map(String::from);
+    if let Some(u) = dl_url.as_deref() {
+        let head_ok = client
+            .head(u)
+            .header("User-Agent", format!("AmorikFM/{}", crate::config::APP_VERSION))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if !head_ok {
+            dl_url = None;
+        }
+    }
     let release_url = val["release_url"]
         .as_str()
         .map(String::from)

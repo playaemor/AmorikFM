@@ -1,9 +1,9 @@
 {
-  "version": "2.1.1",
-  "version_code": 3,
-  "tag": "v2.1.1",
+  "version": "2.1.2",
+  "version_code": 4,
+  "tag": "v2.1.2",
   "release_url": "https://github.com/playaemor/AmorikFM/releases/latest",
   "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/latest/download/AmorikFM_Setup.exe",
   "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/latest/download/AmorikFM.apk",
-  "notes": "Кнопка Play/Pause на плейлисте, перемещение индикатора активного трека, убрано (spotify_import), импорт по ссылкам с любых сайтов с прогресс-баром и сохранение состояния вкладок."
+  "notes": "Исправлены ошибки обновления (502 / detail), автоперезапуск установщика, выбор плейлиста откуда угодно, прогресс-бар импорта и состояние вкладок."
 }

@@ -303,7 +303,7 @@ async function api(url, opts = {}) {
   const ct = resp.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await resp.json() : await resp.text();
   if (!resp.ok) {
-    const errMsg = (data && data.error) || (typeof data === 'string' && data) || `Ошибка ${resp.status}`;
+    const errMsg = (data && (data.detail || data.error)) || (typeof data === 'string' && data) || `Ошибка ${resp.status}`;
     throw new Error(errMsg);
   }
   return data;
@@ -3151,7 +3151,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row">
           <div>
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.1')})</div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.2')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
@@ -3281,11 +3281,16 @@ async function openSettingsModal(initialTab = 'appearance') {
           const info = await api('/api/app/update-check');
           latestUpdateInfo = info;
           if (info.has_update) {
-            st.textContent = `Доступна версия v${info.latest_version}${info.notes ? ' — ' + info.notes.slice(0, 90) : ''}`;
+            if (info.can_auto_install && info.download_url) {
+              st.textContent = `Доступна версия v${info.latest_version}${info.notes ? ' — ' + info.notes.slice(0, 90) : ''}`;
+              instBtn.textContent = `Обновить до v${info.latest_version}`;
+            } else {
+              st.textContent = `Версия v${info.latest_version} ещё собирается или недоступна напрямую`;
+              instBtn.textContent = 'Открыть GitHub Releases';
+            }
             instBtn.classList.remove('hidden');
-            instBtn.textContent = `Обновить до v${info.latest_version}`;
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.1'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.2'}`;
             instBtn.classList.add('hidden');
           }
         } catch (err) {
@@ -3297,6 +3302,10 @@ async function openSettingsModal(initialTab = 'appearance') {
       };
 
       $('sInstallUpdateBtn').onclick = async () => {
+        if (latestUpdateInfo && !latestUpdateInfo.can_auto_install && latestUpdateInfo.release_url) {
+          window.open(latestUpdateInfo.release_url, '_blank');
+          return;
+        }
         const instBtn = $('sInstallUpdateBtn');
         const st = $('sUpdateStatus');
         instBtn.disabled = true;

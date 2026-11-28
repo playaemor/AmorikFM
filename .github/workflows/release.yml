@@ -52,56 +52,56 @@ jobs:
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "2.1.0"
+          $ver = "2.1.2"
           if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $ver = $matches[1] }
           $root = (Get-Location).Path
-          $iss = @"
-          [Setup]
-          AppId={{8F4C71A2-3D5E-4B19-9A22-0E7A61C9D401}
-          AppName=AmorikFM
-          AppVersion=$ver
-          AppPublisher=AmorikFM
-          DefaultDirName={localappdata}\Programs\AmorikFM
-          DefaultGroupName=AmorikFM
-          DisableProgramGroupPage=yes
-          PrivilegesRequired=lowest
-          OutputDir=$root
-          OutputBaseFilename=AmorikFM_Setup
-          SetupIconFile=$root\src-tauri\icons\icon.ico
-          UninstallDisplayIcon={app}\AmorikFM.exe
-          Compression=lzma2
-          SolidCompression=yes
-          WizardStyle=modern
-
-          [Languages]
-          Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
-          Name: "english"; MessagesFile: "compiler:Default.isl"
-
-          [Tasks]
-          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-
-          [Dirs]
-          Name: "{app}\data"
-          Name: "{app}\bin"
-
-          [Files]
-          Source: "$root\AmorikFM.exe"; DestDir: "{app}"; Flags: ignoreversion
-          Source: "$root\AmorikFMServer.exe"; DestDir: "{app}"; Flags: ignoreversion
-          Source: "$root\start.bat"; DestDir: "{app}"; Flags: ignoreversion
-          Source: "$root\README.md"; DestDir: "{app}"; Flags: ignoreversion
-          Source: "$root\bin\yt-dlp.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-          Source: "$root\bin\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-
-          [Icons]
-          Name: "{group}\AmorikFM"; Filename: "{app}\AmorikFM.exe"
-          Name: "{group}\AmorikFM Web"; Filename: "{app}\AmorikFMServer.exe"
-          Name: "{group}\{cm:UninstallProgram,AmorikFM}"; Filename: "{uninstallexe}"
-          Name: "{autodesktop}\AmorikFM"; Filename: "{app}\AmorikFM.exe"; Tasks: desktopicon
-
-          [Run]
-          Filename: "{app}\AmorikFM.exe"; Description: "{cm:LaunchProgram,AmorikFM}"; Flags: nowait postinstall skipifsilent
-          "@
-          Set-Content -Path "$root\setup_ci.iss" -Value $iss -Encoding UTF8
+          $lines = @(
+            '[Setup]',
+            'AppId={{8F4C71A2-3D5E-4B19-9A22-0E7A61C9D401}',
+            'AppName=AmorikFM',
+            "AppVersion=$ver",
+            'AppPublisher=AmorikFM',
+            'DefaultDirName={localappdata}\Programs\AmorikFM',
+            'DefaultGroupName=AmorikFM',
+            'DisableProgramGroupPage=yes',
+            'PrivilegesRequired=lowest',
+            "OutputDir=$root",
+            'OutputBaseFilename=AmorikFM_Setup',
+            "SetupIconFile=$root\src-tauri\icons\icon.ico",
+            'UninstallDisplayIcon={app}\AmorikFM.exe',
+            'Compression=lzma2',
+            'SolidCompression=yes',
+            'WizardStyle=modern',
+            '',
+            '[Languages]',
+            'Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"',
+            'Name: "english"; MessagesFile: "compiler:Default.isl"',
+            '',
+            '[Tasks]',
+            'Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"',
+            '',
+            '[Dirs]',
+            'Name: "{app}\data"',
+            'Name: "{app}\bin"',
+            '',
+            '[Files]',
+            "Source: `"$root\AmorikFM.exe`"; DestDir: `"{app}`"; Flags: ignoreversion",
+            "Source: `"$root\AmorikFMServer.exe`"; DestDir: `"{app}`"; Flags: ignoreversion",
+            "Source: `"$root\start.bat`"; DestDir: `"{app}`"; Flags: ignoreversion",
+            "Source: `"$root\README.md`"; DestDir: `"{app}`"; Flags: ignoreversion",
+            "Source: `"$root\bin\yt-dlp.exe`"; DestDir: `"{app}\bin`"; Flags: ignoreversion",
+            "Source: `"$root\bin\ffmpeg.exe`"; DestDir: `"{app}\bin`"; Flags: ignoreversion",
+            '',
+            '[Icons]',
+            'Name: "{group}\AmorikFM"; Filename: "{app}\AmorikFM.exe"',
+            'Name: "{group}\AmorikFM Web"; Filename: "{app}\AmorikFMServer.exe"',
+            'Name: "{group}\{cm:UninstallProgram,AmorikFM}"; Filename: "{uninstallexe}"',
+            'Name: "{autodesktop}\AmorikFM"; Filename: "{app}\AmorikFM.exe"; Tasks: desktopicon',
+            '',
+            '[Run]',
+            'Filename: "{app}\AmorikFM.exe"; Description: "{cm:LaunchProgram,AmorikFM}"; Flags: nowait postinstall'
+          )
+          Set-Content -Path "$root\setup_ci.iss" -Value ($lines -join "`r`n") -Encoding UTF8
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "$root\setup_ci.iss"
 
       - uses: actions/upload-artifact@v4
@@ -119,15 +119,36 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - name: Setup Android SDK
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> $GITHUB_ENV
+          CMDLINE="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$CMDLINE" ]; then
+            CMDLINE="$(find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n1)"
+          fi
+          yes | "$CMDLINE" --licenses > /dev/null || true
+          "$CMDLINE" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
+      - name: Cache Android debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
       - name: Build Android APK
         run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
           gradle -p android assembleRelease --no-daemon
           cp android/app/build/outputs/apk/release/app-release.apk AmorikFM.apk
 

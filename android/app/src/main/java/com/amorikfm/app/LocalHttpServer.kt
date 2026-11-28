@@ -202,7 +202,7 @@ class LocalHttpServer(
                         JSONObject()
                             .put("ok", true)
                             .put("app", "AmorikFM")
-                            .put("version", "2.1.1")
+                            .put("version", "2.1.2")
                             .put("ytdlp", true)
                             .put("ffmpeg", true)
                             .put("track_count", tracks.length())
@@ -1077,7 +1077,7 @@ class LocalHttpServer(
     }
 
     private fun checkGithubUpdate(): JSONObject {
-        val curVer = "2.1.1"
+        val curVer = "2.1.2"
         val client = OkHttpDownloader.getInstance().client
         runCatching {
             val req = Request.Builder()
@@ -1119,7 +1119,14 @@ class LocalHttpServer(
             if (!resp.isSuccessful) throw IllegalStateException("GitHub вернул HTTP ${resp.code}")
             val valObj = JSONObject(resp.body?.string() ?: "{}")
             val latest = valObj.optString("version", curVer).removePrefix("v")
-            val dlUrl = valObj.optString("android_apk_url", "").takeIf { it.startsWith("http") }
+            var dlUrl = valObj.optString("android_apk_url", "").takeIf { it.startsWith("http") }
+            if (dlUrl != null) {
+                val headOk = runCatching {
+                    val hReq = Request.Builder().url(dlUrl!!).head().header("User-Agent", "AmorikFM/$curVer").build()
+                    client.newCall(hReq).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (!headOk) dlUrl = null
+            }
             return JSONObject()
                 .put("app_version", curVer)
                 .put("latest_version", latest)
@@ -1139,7 +1146,7 @@ class LocalHttpServer(
         val dlClient = OkHttpDownloader.getInstance().client.newBuilder()
             .readTimeout(180, TimeUnit.SECONDS)
             .build()
-        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.1").build()
+        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.2").build()
         dlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Ошибка скачивания APK (HTTP ${resp.code})")
             resp.body?.byteStream()?.use { inp ->
