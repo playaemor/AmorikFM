@@ -11,8 +11,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -85,9 +83,6 @@ class PlaybackService : Service() {
     private lateinit var mediaSession: MediaSessionCompat
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var audioManager: AudioManager? = null
-    private var focusRequest: AudioFocusRequest? = null
-    private var pausedByTransientFocus: Boolean = false
 
     private var curTitle: String = "AmorikFM"
     private var curArtist: String = "Готов к воспроизведению"
@@ -122,35 +117,8 @@ class PlaybackService : Service() {
         wifiLock = @Suppress("DEPRECATION") wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "amorikfm:wifi").apply {
             setReferenceCounted(false)
         }
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setOnAudioFocusChangeListener { change ->
-                when (change) {
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                        if (curPlaying) {
-                            pausedByTransientFocus = true
-                            dispatchCommand("pause", 0L)
-                        }
-                    }
-                    AudioManager.AUDIOFOCUS_GAIN -> {
-                        if (pausedByTransientFocus && !curPlaying) {
-                            pausedByTransientFocus = false
-                            dispatchCommand("play", 0L)
-                        }
-                    }
-                    AudioManager.AUDIOFOCUS_LOSS -> {
-                        pausedByTransientFocus = false
-                        if (curPlaying) dispatchCommand("pause", 0L)
-                    }
-                }
-            }
-            .build()
+        // WebView HTML5 <audio> already manages OS AudioFocus internally for this process;
+        // requesting a separate focus listener here steals focus from WebView ~1s after start and pauses audio.
 
         mediaSession = MediaSessionCompat(this, "AmorikFM").apply {
             setCallback(object : MediaSessionCompat.Callback() {
@@ -251,10 +219,6 @@ class PlaybackService : Service() {
             if (playing) {
                 runCatching { wakeLock?.let { if (!it.isHeld) it.acquire(6 * 60 * 60 * 1000L) } }
                 runCatching { wifiLock?.let { if (!it.isHeld) it.acquire() } }
-                if (!wasPlaying) {
-                    runCatching { focusRequest?.let { req -> audioManager?.requestAudioFocus(req) } }
-                    pausedByTransientFocus = false
-                }
             } else if (wasPlaying) {
                 runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
                 runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
@@ -427,7 +391,6 @@ class PlaybackService : Service() {
         if (instance === this) instance = null
         runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
         runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
-        runCatching { focusRequest?.let { req -> audioManager?.abandonAudioFocusRequest(req) } }
         runCatching { unregisterReceiver(noisyReceiver) }
         runCatching { mediaSession.release() }
         super.onDestroy()

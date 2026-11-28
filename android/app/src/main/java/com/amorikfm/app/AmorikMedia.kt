@@ -406,7 +406,7 @@ class AmorikMedia(
             .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.6").build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.7").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
@@ -538,7 +538,7 @@ class AmorikMedia(
         val req = Request.Builder()
             .url("https://api-partner.spotify.com/pathfinder/v2/query")
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", "AmorikFM/2.1.6")
+            .header("User-Agent", "AmorikFM/2.1.7")
             .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val pfClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
@@ -706,7 +706,7 @@ class AmorikMedia(
     }
 
     private fun fetchYandexJson(url: String): JSONObject {
-        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.6").header("Accept", "application/json").build()
+        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.7").header("Accept", "application/json").build()
         val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
         ymClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -728,7 +728,7 @@ class AmorikMedia(
                 try {
                     val body = FormBody.Builder().add("track-ids", chunk.joinToString(",")).build()
                     val req = Request.Builder().url("https://api.music.yandex.net/tracks")
-                        .header("User-Agent", "AmorikFM/2.1.6").post(body).build()
+                        .header("User-Agent", "AmorikFM/2.1.7").post(body).build()
                     ymClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("result")
@@ -1107,7 +1107,7 @@ class AmorikMedia(
         streamCache["extvid:${sha16(url)}"] = RemoteStreamInfo(
             url = best.content,
             mime = if (best.format == MediaFormat.WEBM) "video/webm" else "video/mp4",
-            headers = mapOf("User-Agent" to OkHttpDownloader.USER_AGENT),
+            headers = streamHeadersForUrl(best.content),
             expiresAtMs = System.currentTimeMillis() + 15 * 60_000L
         )
         return JSONObject()
@@ -1547,36 +1547,82 @@ class AmorikMedia(
 
         val plat = track.optString("source_type", "")
         val srcUrl = if (track.isNull("source_url")) "" else track.optString("source_url", "")
-        if (plat != "youtube" && !force) {
+        if (plat == "local" && !force) {
             return JSONObject().put("has_video", false).put("is_full_video", false).put("is_video_cached", false).put("video_url", JSONObject.NULL)
         }
-        val url = srcUrl.ifEmpty { ensureTrackSourceUrl(track) }
-        val ex = ServiceList.YouTube.getStreamExtractor(url)
-        ex.fetchPage()
+        if (!track.isNull("has_video") && !track.optBoolean("has_video", true) && !force) {
+            return JSONObject().put("has_video", false).put("is_full_video", false).put("is_video_cached", false).put("video_url", JSONObject.NULL)
+        }
+
+        val candidatesUrl = mutableListOf<String>()
+        val directYt = srcUrl.takeIf { "youtube.com" in it.lowercase() || "youtu.be" in it.lowercase() || "music.youtube.com" in it.lowercase() }
+        if (directYt != null) candidatesUrl.add(directYt)
+        val art = track.optString("artist", "")
+        val ttl = track.optString("title", "")
+        val dur = track.optLong("duration_ms", 0L)
+
+        var chosenEx: org.schabi.newpipe.extractor.stream.StreamExtractor? = null
+        var resolvedYtUrl = ""
+        for (u in candidatesUrl) {
+            val ex = runCatching { ServiceList.YouTube.getStreamExtractor(u).also { it.fetchPage() } }.getOrNull()
+            if (ex != null) {
+                chosenEx = ex
+                resolvedYtUrl = u
+                break
+            }
+        }
+        if (chosenEx == null && (art.isNotBlank() || ttl.isNotBlank())) {
+            val q = "${cleanMetaForLyrics(art)} ${cleanMetaForLyrics(ttl)}".trim()
+            if (q.length >= 2) {
+                val ytItems = runCatching { searchPlatform("youtube", q, 1, 6) }.getOrNull().orEmpty()
+                val sorted = ytItems.filter { !it.sourceUrl.isNullOrBlank() }
+                    .sortedByDescending { item ->
+                        scoreCandidate(item, ttl, art, dur) +
+                            if (!item.uploader.endsWith("- Topic", ignoreCase = true) && !item.artist.endsWith("- Topic", ignoreCase = true)) 0.15 else 0.0
+                    }
+                for (cand in sorted.take(2)) {
+                    val u = cand.sourceUrl ?: continue
+                    val ex = runCatching { ServiceList.YouTube.getStreamExtractor(u).also { it.fetchPage() } }.getOrNull()
+                    if (ex != null) {
+                        chosenEx = ex
+                        resolvedYtUrl = u
+                        break
+                    }
+                }
+            }
+        }
+        val ex = chosenEx
+            ?: run {
+                db.updateTrackMedia(trackId, videoHasClip = false)
+                return JSONObject().put("has_video", false).put("is_full_video", false).put("is_video_cached", false).put("video_url", JSONObject.NULL)
+            }
 
         val candidates: List<VideoStream> = ((ex.videoStreams ?: emptyList()) + (ex.videoOnlyStreams ?: emptyList()))
             .filter { it.format == MediaFormat.MPEG_4 }
             .ifEmpty { (ex.videoStreams ?: emptyList()) + (ex.videoOnlyStreams ?: emptyList()) }
 
         val best = pickCompactVideoStream(candidates)
-            ?: return JSONObject().put("has_video", false).put("is_full_video", false).put("is_video_cached", false).put("video_url", JSONObject.NULL)
+            ?: run {
+                db.updateTrackMedia(trackId, videoHasClip = false)
+                return JSONObject().put("has_video", false).put("is_full_video", false).put("is_video_cached", false).put("video_url", JSONObject.NULL)
+            }
 
         val h = parseHeight(best.resolution).coerceAtLeast(240)
-        val hasClip = track.isNull("video_has_clip").let {
-            if (!it) track.optBoolean("has_video", true) else !track.optString("source_url").contains("music.youtube.com")
-        }
-        db.updateTrackMedia(trackId, videoHasClip = true)
+        val uploader = runCatching { ex.uploaderName ?: "" }.getOrDefault("")
+        val hasClip = !resolvedYtUrl.contains("music.youtube.com", true) && !uploader.endsWith("- Topic", ignoreCase = true)
+        db.updateTrackMedia(trackId, videoHasClip = hasClip)
         streamCache["vid:$trackId"] = RemoteStreamInfo(
             url = best.content,
             mime = if (best.format == MediaFormat.WEBM) "video/webm" else "video/mp4",
-            headers = mapOf("User-Agent" to OkHttpDownloader.USER_AGENT),
+            headers = streamHeadersForUrl(best.content),
             expiresAtMs = System.currentTimeMillis() + 15 * 60_000L
         )
+        val allowed = hasClip || force
         return JSONObject()
             .put("has_video", true)
-            .put("is_full_video", hasClip || force)
+            .put("is_full_video", hasClip)
             .put("is_video_cached", false)
-            .put("video_url", "/api/tracks/$trackId/video")
+            .put("video_url", if (allowed) "/api/tracks/$trackId/video" else JSONObject.NULL)
             .put("width", (h * 16) / 9)
             .put("height", h)
     }
@@ -1973,7 +2019,7 @@ class AmorikMedia(
             if (art.isBlank() || cleanTitle.isBlank()) continue
             val lovhUrl = "https://api.lyrics.ovh/v1/${encPath(art)}/${encPath(cleanTitle)}"
             val txt = runCatching {
-                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.6").build()
+                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.7").build()
                 http.newCall(req).execute().use { r ->
                     if (!r.isSuccessful) null
                     else JSONObject(r.body?.string() ?: "{}").optString("lyrics", "").trim().takeIf { it.isNotEmpty() }
@@ -2011,7 +2057,7 @@ class AmorikMedia(
         var url = "https://lrclib.net/api/get?track_name=${encParam(title)}&artist_name=${encParam(artist)}"
         if (durationMs > 0) url += "&duration=${maxOf(1L, durationMs / 1000L)}"
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.6").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.7").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) null else lrclibJsonToResult(JSONObject(r.body?.string() ?: "{}"))
             }
@@ -2020,7 +2066,7 @@ class AmorikMedia(
 
     private fun fetchLrclibSearch(url: String, wantTitle: String, wantArtist: String, durationMs: Long): JSONObject? {
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.6").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.7").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null
                 val arr = JSONArray(r.body?.string() ?: "[]")

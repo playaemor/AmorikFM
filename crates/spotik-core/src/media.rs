@@ -1745,14 +1745,21 @@ impl MediaService {
             }
         }
         if is_youtube_url(source_url) {
-            let mut args = vec![
-                "--extractor-args".to_string(),
-                "youtube:player_client=android_vr,tv,web_embedded,ios".to_string(),
-            ];
-            args.extend_from_slice(base_args);
-            match self.run_ytdlp(&args, timeout_secs).await {
-                Ok(res) => return Ok(res),
-                Err(e) => last_err = Some(e),
+            // Avoid android_vr because its googlevideo URLs frequently return HTTP 403;
+            // plain `android` bypasses bot-check and returns HTTP 206 progressive streams.
+            for client in ["youtube:player_client=android", "youtube:player_client=tv_embedded,ios"] {
+                let mut args = vec![
+                    "--extractor-args".to_string(),
+                    client.to_string(),
+                ];
+                if !base_args.iter().any(|a| a == "-f") && base_args.iter().any(|a| a == "--dump-single-json") {
+                    args.push("--ignore-no-formats-error".to_string());
+                }
+                args.extend_from_slice(base_args);
+                match self.run_ytdlp(&args, timeout_secs).await {
+                    Ok(res) => return Ok(res),
+                    Err(e) => last_err = Some(e),
+                }
             }
         }
         if prefer_alt {
@@ -1805,9 +1812,9 @@ impl MediaService {
         };
 
         let fmt = if data_saver {
-            "bestaudio[abr<=128][protocol^=http]/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio"
+            "bestaudio[abr<=128][protocol^=http]/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best[acodec!=none][protocol^=http]/best[acodec!=none]"
         } else {
-            "bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=mp3][protocol^=http]/bestaudio[protocol^=http]/bestaudio"
+            "bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=mp3][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best[acodec!=none][protocol^=http]/best[acodec!=none]"
         };
 
         let raw = self
@@ -2242,13 +2249,15 @@ impl MediaService {
             return Ok((false, false, 0, 0));
         }
         let raw = self
-            .run_ytdlp(
+            .run_ytdlp_with_clients_opt(
                 &[
                     "--dump-single-json".to_string(),
                     "--no-playlist".to_string(),
                     source_url.to_string(),
                 ],
+                source_url,
                 45,
+                false,
             )
             .await?;
         let data: Value = serde_json::from_str(&raw)?;
@@ -2259,7 +2268,7 @@ impl MediaService {
             .or_else(|| data["channel"].as_str())
             .unwrap_or("");
         let is_topic = uploader.ends_with("- Topic");
-        let is_full_video = width > height && width >= 480 && !is_topic;
+        let is_full_video = width > height && width >= 320 && !is_topic;
 
         // Extract and cache a direct progressive MP4/WebM video stream URL from the same probe
         if let Some(vid_stream) = pick_best_video_stream(&data) {
@@ -2268,6 +2277,33 @@ impl MediaService {
         }
 
         Ok((width > 0 && height > 0, is_full_video, width, height))
+    }
+
+    async fn find_youtube_video_candidate(&self, track: &TrackDto) -> Option<String> {
+        let artist = clean_meta_for_lyrics(&track.artist);
+        let title = clean_meta_for_lyrics(&track.title);
+        let q = format!("{artist} {title}").trim().to_string();
+        if q.len() < 2 {
+            return None;
+        }
+        let cands = self.search_media(&q, "youtube", 1, 6).await.ok()?;
+        let mut best_url: Option<String> = None;
+        let mut best_score = 0.35_f64;
+        for c in &cands {
+            let Some(u) = c.source_url.as_deref().filter(|u| is_youtube_url(u)) else {
+                continue;
+            };
+            let mut s = score_candidate(&track.artist, &track.title, track.duration_ms, c);
+            let ch = c.uploader.as_str();
+            if !ch.ends_with("- Topic") {
+                s += 0.15;
+            }
+            if s > best_score {
+                best_score = s;
+                best_url = Some(u.to_string());
+            }
+        }
+        best_url
     }
 
     pub async fn get_external_video_info(
@@ -2313,15 +2349,17 @@ impl MediaService {
             return Ok(StreamTarget::Remote(cached));
         }
         let raw = self
-            .run_ytdlp(
+            .run_ytdlp_with_clients_opt(
                 &[
                     "--dump-single-json".to_string(),
                     "--no-playlist".to_string(),
                     "-f".to_string(),
-                    "bestvideo[height<=720][ext=mp4][protocol^=http]/best[height<=720][ext=mp4][protocol^=http]/bestvideo[height<=720][protocol^=http]".to_string(),
+                    "bestvideo[height<=720][ext=mp4][protocol^=http]/best[height<=720][ext=mp4][protocol^=http]/bestvideo[height<=720][protocol^=http]/best[height<=720][protocol^=http]".to_string(),
                     source_url.to_string(),
                 ],
+                source_url,
                 45,
+                false,
             )
             .await?;
         let data: Value = serde_json::from_str(&raw)?;
@@ -2376,17 +2414,6 @@ impl MediaService {
             });
         }
 
-        let Some(url) = track.source_url.as_deref().filter(|u| is_youtube_url(u)) else {
-            return Ok(VideoInfoResponse {
-                has_video: false,
-                is_full_video: false,
-                is_video_cached: false,
-                video_url: None,
-                width: 0,
-                height: 0,
-            });
-        };
-
         if is_vid_cached {
             return Ok(VideoInfoResponse {
                 has_video: true,
@@ -2398,20 +2425,34 @@ impl MediaService {
             });
         }
 
-        if track.has_video == Some(false) && !force {
+        if track.source_type == "local" && !force {
             return Ok(VideoInfoResponse {
-                has_video: true,
+                has_video: false,
                 is_full_video: false,
                 is_video_cached: false,
                 video_url: None,
-                width: 1080,
-                height: 1080,
+                width: 0,
+                height: 0,
             });
         }
 
-        // If already known true AND we have direct URL cached, return immediately
+        if track.has_video == Some(false) && !force {
+            return Ok(VideoInfoResponse {
+                has_video: false,
+                is_full_video: false,
+                is_video_cached: false,
+                video_url: None,
+                width: 0,
+                height: 0,
+            });
+        }
+
+        // If already known true AND we have a direct stream URL cached, return immediately
         if track.has_video == Some(true)
-            && self.get_cached_remote(&format!("video:{url}")).await.is_some()
+            && self
+                .get_cached_remote(&format!("video:track:{track_id}"))
+                .await
+                .is_some()
         {
             return Ok(VideoInfoResponse {
                 has_video: true,
@@ -2423,7 +2464,56 @@ impl MediaService {
             });
         }
 
-        let (has_v, is_full, w, h) = self.probe_youtube_video(url).await?;
+        let yt_direct = track
+            .source_url
+            .as_deref()
+            .filter(|u| is_youtube_url(u))
+            .map(|u| u.to_string());
+
+        let mut probed: Option<(String, bool, bool, i64, i64)> = None;
+        if let Some(ref u) = yt_direct {
+            if let Ok((has_v, is_full, w, h)) = self.probe_youtube_video(u).await {
+                if has_v && (is_full || force) {
+                    probed = Some((u.clone(), has_v, is_full, w, h));
+                }
+            }
+        }
+        if probed.is_none() {
+            if let Some(fallback_yt) = self.find_youtube_video_candidate(&track).await {
+                if yt_direct.as_deref() != Some(fallback_yt.as_str()) {
+                    if let Ok((has_v, is_full, w, h)) = self.probe_youtube_video(&fallback_yt).await {
+                        if has_v {
+                            probed = Some((fallback_yt, has_v, is_full, w, h));
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((resolved_url, has_v, is_full, w, h)) = probed else {
+            let _ = self
+                .db
+                .update_track_media(
+                    track_id, None, None, None, None, None, None, None,
+                    Some(Some(false)),
+                    None,
+                )
+                .await;
+            return Ok(VideoInfoResponse {
+                has_video: false,
+                is_full_video: false,
+                is_video_cached: false,
+                video_url: None,
+                width: 0,
+                height: 0,
+            });
+        };
+
+        if let Some(stream) = self.get_cached_remote(&format!("video:{resolved_url}")).await {
+            self.put_cached_remote(format!("video:track:{track_id}"), stream)
+                .await;
+        }
+
         let _ = self
             .db
             .update_track_media(
@@ -2461,49 +2551,87 @@ impl MediaService {
             return Ok(StreamTarget::File(p.clone(), mime_for_video(&p).to_string()));
         }
 
+        if let Some(cached) = self.get_cached_remote(&format!("video:track:{track_id}")).await {
+            return Ok(StreamTarget::Remote(cached));
+        }
+
         let track = self
             .db
             .get_track(track_id)
             .await?
             .ok_or_else(|| AppError::not_found("Трек не найден"))?;
-        let url = track
-            .source_url
-            .filter(|u| is_youtube_url(u))
-            .ok_or_else(|| AppError::not_found("Видео доступно только для треков с YouTube"))?;
 
-        if let Some(cached) = self.get_cached_remote(&format!("video:{url}")).await {
-            return Ok(StreamTarget::Remote(cached));
+        let mut candidate_urls: Vec<String> = Vec::new();
+        if let Some(u) = track.source_url.as_deref().filter(|u| is_youtube_url(u)) {
+            if let Some(cached) = self.get_cached_remote(&format!("video:{u}")).await {
+                return Ok(StreamTarget::Remote(cached));
+            }
+            candidate_urls.push(u.to_string());
+        }
+        if let Some(alt_url) = self.find_youtube_video_candidate(&track).await {
+            if !candidate_urls.iter().any(|u| u == &alt_url) {
+                candidate_urls.push(alt_url);
+            }
+        }
+        if candidate_urls.is_empty() {
+            return Err(AppError::not_found("Видеоклип для трека не найден"));
         }
 
-        let raw = self
-            .run_ytdlp(
-                &[
-                    "--dump-single-json".to_string(),
-                    "--no-playlist".to_string(),
-                    "-f".to_string(),
-                    "bestvideo[height<=720][ext=mp4][protocol^=http]/best[height<=720][ext=mp4][protocol^=http]/bestvideo[height<=720][protocol^=http]".to_string(),
-                    url.clone(),
-                ],
-                45,
-            )
-            .await?;
-        let data: Value = serde_json::from_str(&raw)?;
-        if let Some(stream) = pick_best_video_stream(&data)
-            .or_else(|| {
-                data["url"].as_str().map(|u| RemoteStreamInfo {
-                    url: u.to_string(),
-                    mime: mime_for_video_ext(data["ext"].as_str().unwrap_or("mp4")).to_string(),
-                    headers: extract_http_headers(&data),
-                    expires_at: chrono::Utc::now() + chrono::Duration::hours(2),
-                })
-            })
-        {
-            self.put_cached_remote(format!("video:{url}"), stream.clone()).await;
-            return Ok(StreamTarget::Remote(stream));
+        let mut last_err: Option<AppError> = None;
+        for url in &candidate_urls {
+            if let Some(cached) = self.get_cached_remote(&format!("video:{url}")).await {
+                self.put_cached_remote(format!("video:track:{track_id}"), cached.clone())
+                    .await;
+                return Ok(StreamTarget::Remote(cached));
+            }
+            let raw_res = self
+                .run_ytdlp_with_clients_opt(
+                    &[
+                        "--dump-single-json".to_string(),
+                        "--no-playlist".to_string(),
+                        "-f".to_string(),
+                        "bestvideo[height<=720][ext=mp4][protocol^=http]/best[height<=720][ext=mp4][protocol^=http]/bestvideo[height<=720][protocol^=http]/best[height<=720][protocol^=http]".to_string(),
+                        url.clone(),
+                    ],
+                    url,
+                    45,
+                    false,
+                )
+                .await;
+            match raw_res {
+                Ok(raw) => {
+                    if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(stream) = pick_best_video_stream(&data).or_else(|| {
+                            data["url"].as_str().map(|u| RemoteStreamInfo {
+                                url: u.to_string(),
+                                mime: mime_for_video_ext(data["ext"].as_str().unwrap_or("mp4"))
+                                    .to_string(),
+                                headers: extract_http_headers(&data),
+                                expires_at: chrono::Utc::now() + chrono::Duration::hours(2),
+                            })
+                        }) {
+                            self.put_cached_remote(format!("video:{url}"), stream.clone())
+                                .await;
+                            self.put_cached_remote(
+                                format!("video:track:{track_id}"),
+                                stream.clone(),
+                            )
+                            .await;
+                            return Ok(StreamTarget::Remote(stream));
+                        }
+                    }
+                    if let Ok(saved) = self.download_video_stem(url, &stem).await {
+                        return Ok(StreamTarget::File(
+                            saved.clone(),
+                            mime_for_video(&saved).to_string(),
+                        ));
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
         }
 
-        let saved = self.download_video_stem(&url, &stem).await?;
-        Ok(StreamTarget::File(saved.clone(), mime_for_video(&saved).to_string()))
+        Err(last_err.unwrap_or_else(|| AppError::bad_gateway("Не удалось получить видеопоток")))
     }
 
     pub async fn cache_track_video(&self, track_id: i64) -> Result<TrackDto, AppError> {
@@ -2516,12 +2644,14 @@ impl MediaService {
             .get_track(track_id)
             .await?
             .ok_or_else(|| AppError::not_found("Трек не найден"))?;
-        let url = track
-            .source_url
-            .filter(|u| is_youtube_url(u))
-            .ok_or_else(|| AppError::not_found("Видео доступно только для треков с YouTube"))?;
-
         let stem = format!("vid_tr_{track_id}");
+        let url = if let Some(u) = track.source_url.as_deref().filter(|u| is_youtube_url(u)) {
+            u.to_string()
+        } else {
+            self.find_youtube_video_candidate(&track)
+                .await
+                .ok_or_else(|| AppError::not_found("Видеоклип для трека не найден"))?
+        };
         let saved = if let Some(p) = find_existing_media(&self.paths.video_dir, &stem) {
             p
         } else {
@@ -2548,16 +2678,18 @@ impl MediaService {
 
     async fn download_video_stem(&self, source_url: &str, stem: &str) -> Result<PathBuf, AppError> {
         let out_tpl = self.paths.video_dir.join(format!("{stem}.%(ext)s"));
-        self.run_ytdlp(
+        self.run_ytdlp_with_clients_opt(
             &[
                 "--no-playlist".to_string(),
                 "-f".to_string(),
-                "bestvideo[height<=720][ext=mp4]/best[height<=720][ext=mp4]/bestvideo[height<=720]".to_string(),
+                "bestvideo[height<=720][ext=mp4]/best[height<=720][ext=mp4]/bestvideo[height<=720]/best[height<=720]".to_string(),
                 "--output".to_string(),
                 out_tpl.to_string_lossy().to_string(),
                 source_url.to_string(),
             ],
+            source_url,
             180,
+            false,
         )
         .await?;
 
@@ -3273,7 +3405,7 @@ fn pick_best_video_stream(data: &Value) -> Option<RemoteStreamInfo> {
             score += 50;
         }
         if vcodec.starts_with("avc1") {
-            score += 150;
+            score += 500;
         }
         candidates.push((score, f));
     }

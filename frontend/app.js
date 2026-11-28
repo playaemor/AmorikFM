@@ -429,7 +429,7 @@ function updateVideoQuickButton() {
   const btn = els.videoBgQuickBtn;
   if (!btn) return;
   const tr = state.player.currentTrack;
-  if (!tr || tr.source_type !== 'youtube') {
+  if (!tr || (tr.source_type === 'local' && !tr.video_file && !state.player.hasVideoBg)) {
     btn.classList.add('hidden');
     return;
   }
@@ -871,6 +871,7 @@ function initAudioListeners() {
     setLoadingSpinner(false);
     const tr = state.player.currentTrack;
     if (tr) tr._lastProgressAt = Date.now();
+    syncVideoPlayback();
     pushNativeAndStoreState(true);
   });
   a.addEventListener('canplay', () => setLoadingSpinner(false));
@@ -964,14 +965,16 @@ function initAudioListeners() {
   }, 4500);
 
   if (els.bgVideo) {
-    els.bgVideo.addEventListener('canplay', () => {
+    const onBgVideoReady = () => {
       const curKey = trackVideoKey(state.player.currentTrack);
       if (state.player.videoTrackId && curKey && curKey === state.player.videoTrackId) {
         state.player.hasVideoBg = true;
         applyVisualPrefs();
         syncVideoPlayback();
       }
-    });
+    };
+    els.bgVideo.addEventListener('canplay', onBgVideoReady);
+    els.bgVideo.addEventListener('loadeddata', onBgVideoReady);
     els.bgVideo.addEventListener('error', () => {
       clearBgVideo();
     });
@@ -1214,22 +1217,23 @@ async function setupTrackVideoBackground(track, force = false) {
     updateVideoQuickButton();
     return;
   }
-  if (track.source_type !== 'youtube' && !track.video_file) {
+  if (track.source_type === 'local' && !track.video_file && !force) {
     updateVideoQuickButton();
     return;
   }
 
   const key = trackVideoKey(track);
   const reqSeq = ++state.player.videoReqSeq;
+  const wantForce = force || state.prefs.videoBgMode === 'always';
   try {
     const infoUrl = track.isExternal
-      ? `/api/media/video-info-external?url=${encodeURIComponent(track.source_url || '')}&force=${force ? 'true' : 'false'}`
-      : `/api/tracks/${track.id}/video-info?force=${force ? 'true' : 'false'}`;
+      ? `/api/media/video-info-external?url=${encodeURIComponent(track.source_url || '')}&force=${wantForce ? 'true' : 'false'}`
+      : `/api/tracks/${track.id}/video-info?force=${wantForce ? 'true' : 'false'}`;
     const info = await api(infoUrl);
     if (reqSeq !== state.player.videoReqSeq) return;
     if (!state.player.currentTrack || trackVideoKey(state.player.currentTrack) !== key) return;
 
-    const allow = state.prefs.videoBgMode === 'always' ? info.has_video : info.is_full_video;
+    const allow = wantForce ? info.has_video : info.is_full_video;
     if (!allow || !info.video_url) {
       updateVideoQuickButton();
       return;
@@ -1628,17 +1632,6 @@ function renderSidebarPlaylists() {
   });
 }
 
-const PLAYLIST_SORT_OPTIONS = [
-  { id: 'custom', label: 'Порядок: По умолчанию' },
-  { id: 'added_desc', label: 'Сначала новые' },
-  { id: 'added_asc', label: 'Сначала старые' },
-  { id: 'title_asc', label: 'По названию (А–Я)' },
-  { id: 'artist_asc', label: 'По исполнителю (А–Я)' },
-  { id: 'duration_desc', label: 'Сначала длинные' },
-  { id: 'duration_asc', label: 'Сначала короткие' },
-  { id: 'source', label: 'По источнику' },
-];
-
 function getViewSortMode(viewKey) {
   return state.sortModes[viewKey] || 'custom';
 }
@@ -1648,6 +1641,32 @@ function setViewSortMode(viewKey, mode) {
   try {
     localStorage.setItem('amorik_sort_modes', JSON.stringify(state.sortModes));
   } catch {}
+}
+
+function nextSortModeForColumn(curMode, col) {
+  if (col === 'added') {
+    if (curMode === 'added_desc') return 'added_asc';
+    if (curMode === 'added_asc') return 'custom';
+    return 'added_desc';
+  }
+  if (col === 'title') {
+    if (curMode === 'title_asc') return 'title_desc';
+    if (curMode === 'title_desc') return 'artist_asc';
+    if (curMode === 'artist_asc') return 'artist_desc';
+    if (curMode === 'artist_desc') return 'custom';
+    return 'title_asc';
+  }
+  if (col === 'source') {
+    if (curMode === 'source') return 'source_desc';
+    if (curMode === 'source_desc') return 'custom';
+    return 'source';
+  }
+  if (col === 'duration') {
+    if (curMode === 'duration_desc') return 'duration_asc';
+    if (curMode === 'duration_asc') return 'custom';
+    return 'duration_desc';
+  }
+  return 'custom';
 }
 
 function sortTracksList(tracks, mode) {
@@ -1662,19 +1681,16 @@ function sortTracksList(tracks, mode) {
     if (mode === 'added_desc') return addedTime(b) - addedTime(a) || (b.id - a.id);
     if (mode === 'added_asc') return addedTime(a) - addedTime(b) || (a.id - b.id);
     if (mode === 'title_asc') return cmpStr(a.title, b.title) || cmpStr(a.artist, b.artist);
+    if (mode === 'title_desc') return cmpStr(b.title, a.title) || cmpStr(b.artist, a.artist);
     if (mode === 'artist_asc') return cmpStr(a.artist, b.artist) || cmpStr(a.title, b.title);
+    if (mode === 'artist_desc') return cmpStr(b.artist, a.artist) || cmpStr(b.title, a.title);
     if (mode === 'duration_desc') return (b.duration_ms || 0) - (a.duration_ms || 0) || cmpStr(a.title, b.title);
     if (mode === 'duration_asc') return (a.duration_ms || 0) - (b.duration_ms || 0) || cmpStr(a.title, b.title);
     if (mode === 'source') return cmpStr(sourceLabel(a.source_type), sourceLabel(b.source_type)) || cmpStr(a.title, b.title);
+    if (mode === 'source_desc') return cmpStr(sourceLabel(b.source_type), sourceLabel(a.source_type)) || cmpStr(a.title, b.title);
     return 0;
   });
   return list;
-}
-
-function renderSortSelectHtml(id, selected) {
-  return `<select class="select-input playlist-sort-select" id="${id}" title="Сортировка треков">${
-    PLAYLIST_SORT_OPTIONS.map((opt) => `<option value="${opt.id}" ${opt.id === selected ? 'selected' : ''}>${esc(opt.label)}</option>`).join('')
-  }</select>`;
 }
 
 function updateNavActive() {
@@ -1947,7 +1963,6 @@ async function renderPlaylistView() {
         </button>
       </div>
       <div class="action-bar-right">
-        ${renderSortSelectHtml('plSortSelect', sortKey)}
         <button class="pill-secondary" id="plEditBtn">Изменить</button>
         <button class="pill-secondary pill-danger" id="plDeleteBtn">Удалить</button>
       </div>
@@ -1956,7 +1971,7 @@ async function renderPlaylistView() {
     ${renderBatchBannerHtml()}
 
     <section class="track-table-wrap">
-      ${filtered.length ? renderTrackTableHtml(filtered, !q && sortKey === 'custom') : '<div class="empty-state"><h3>Нет треков</h3><p>Добавьте треки из поиска, ленты или импортируйте по ссылке.</p></div>'}
+      ${filtered.length ? renderTrackTableHtml(filtered, !q && sortKey === 'custom', sortKey) : '<div class="empty-state"><h3>Нет треков</h3><p>Добавьте треки из поиска, ленты или импортируйте по ссылке.</p></div>'}
     </section>
   `;
 
@@ -1980,16 +1995,15 @@ async function renderPlaylistView() {
   $('plAddTrackBtn').onclick = () => switchView('discover');
   $('plDownloadAllBtn').onclick = () => startPlaylistDownload(pl.id);
   $('plEditBtn').onclick = () => openEditPlaylistModal(pl);
-  $('plSortSelect').onchange = (e) => {
-    setViewSortMode(getViewStateKey('playlist', pl.id), e.target.value);
-    renderPlaylistView();
-  };
   const delBtn = $('plDeleteBtn');
   if (delBtn) {
     delBtn.onclick = () => openConfirmDeletePlaylistModal(pl);
   }
 
-  bindTrackTableEvents(filtered, !q && sortKey === 'custom', pl.id);
+  bindTrackTableEvents(filtered, !q && sortKey === 'custom', pl.id, {
+    viewKey: getViewStateKey('playlist', pl.id),
+    onSort: () => renderPlaylistView(),
+  });
   updatePlayButtons();
 }
 
@@ -2028,13 +2042,10 @@ async function renderCollectionView(likedOnly) {
         </button>
         <button class="pill-secondary" id="colShuffleBtn">Перемешать</button>
       </div>
-      <div class="action-bar-right">
-        ${renderSortSelectHtml('colSortSelect', sortKey)}
-      </div>
     </section>
 
     <section class="track-table-wrap">
-      ${state.tracksList.length ? renderTrackTableHtml(state.tracksList, false) : '<div class="empty-state"><h3>Пусто</h3><p>Отметьте понравившиеся треки сердечком или добавьте музыку.</p></div>'}
+      ${state.tracksList.length ? renderTrackTableHtml(state.tracksList, false, sortKey) : '<div class="empty-state"><h3>Пусто</h3><p>Отметьте понравившиеся треки сердечком или добавьте музыку.</p></div>'}
     </section>
   `;
 
@@ -2051,12 +2062,11 @@ async function renderCollectionView(likedOnly) {
     if (els.mShuffleBtn) els.mShuffleBtn.classList.add('active');
     setQueueAndPlay(state.tracksList, 0, { view: state.activeView, playlistId: null });
   };
-  $('colSortSelect').onchange = (e) => {
-    setViewSortMode(colKey, e.target.value);
-    renderCollectionView(likedOnly);
-  };
 
-  bindTrackTableEvents(state.tracksList, false, null);
+  bindTrackTableEvents(state.tracksList, false, null, {
+    viewKey: colKey,
+    onSort: () => renderCollectionView(likedOnly),
+  });
   updatePlayButtons();
 }
 
@@ -2358,7 +2368,7 @@ function renderTrackRowsSliceHtml(tracks, startIdx, endIdx, draggable) {
     .join('');
 }
 
-function renderTrackTableHtml(tracks, draggable) {
+function renderTrackTableHtml(tracks, draggable, sortKey = 'custom') {
   const initialCount = Math.min(tracks.length, TRACK_TABLE_PAGE_SIZE);
   const rows = renderTrackRowsSliceHtml(tracks, 0, initialCount, draggable);
   const rem = tracks.length - initialCount;
@@ -2371,13 +2381,31 @@ function renderTrackTableHtml(tracks, draggable) {
     `
     : '';
 
+  const isAdded = sortKey === 'added_desc' || sortKey === 'added_asc';
+  const addedLabel = sortKey === 'added_desc' ? '# ▼' : (sortKey === 'added_asc' ? '# ▲' : '#');
+
+  const isTitle = ['title_asc', 'title_desc', 'artist_asc', 'artist_desc'].includes(sortKey);
+  const titleLabel = sortKey === 'title_asc'
+    ? 'Название ▲'
+    : (sortKey === 'title_desc'
+      ? 'Название ▼'
+      : (sortKey === 'artist_asc'
+        ? 'Исполн. ▲'
+        : (sortKey === 'artist_desc' ? 'Исполн. ▼' : 'Название')));
+
+  const isSource = sortKey === 'source' || sortKey === 'source_desc';
+  const sourceLbl = sortKey === 'source' ? 'Источник ▲' : (sortKey === 'source_desc' ? 'Источник ▼' : 'Источник');
+
+  const isDur = sortKey === 'duration_desc' || sortKey === 'duration_asc';
+  const durLabel = sortKey === 'duration_desc' ? 'Время ▼' : (sortKey === 'duration_asc' ? 'Время ▲' : 'Время');
+
   return `
     <div class="track-table-head">
-      <div>#</div>
-      <div>Название</div>
-      <div class="col-source">Источник</div>
+      <button type="button" class="sort-col-btn sort-col-center ${isAdded ? 'is-sorted' : ''}" data-sort-col="added" title="Сортировать по дате добавления">${addedLabel}</button>
+      <button type="button" class="sort-col-btn ${isTitle ? 'is-sorted' : ''}" data-sort-col="title" title="Сортировать: Название А–Я / Я–А / Исполнитель">${titleLabel}</button>
+      <button type="button" class="col-source sort-col-btn ${isSource ? 'is-sorted' : ''}" data-sort-col="source" title="Сортировать по источнику">${sourceLbl}</button>
       <div style="text-align:right">Действия</div>
-      <div style="text-align:right">Время</div>
+      <button type="button" class="sort-col-btn sort-col-right ${isDur ? 'is-sorted' : ''}" data-sort-col="duration" title="Сортировать по длительности">${durLabel}</button>
     </div>
     <div id="trackTableRows">${rows}</div>
     ${moreHtml}
@@ -2440,10 +2468,20 @@ function bindTrackRowElement(row, tracks, trackMap, draggable, playlistId, playC
   }
 }
 
-function bindTrackTableEvents(tracks, draggable, playlistId) {
+function bindTrackTableEvents(tracks, draggable, playlistId, sortCtx = null) {
   if (state.trackTableObserver) {
     state.trackTableObserver.disconnect();
     state.trackTableObserver = null;
+  }
+  if (sortCtx && sortCtx.viewKey && typeof sortCtx.onSort === 'function') {
+    document.querySelectorAll('.track-table-head [data-sort-col]').forEach((btn) => {
+      btn.onclick = () => {
+        const col = btn.dataset.sortCol;
+        const nextMode = nextSortModeForColumn(getViewSortMode(sortCtx.viewKey), col);
+        setViewSortMode(sortCtx.viewKey, nextMode);
+        sortCtx.onSort();
+      };
+    });
   }
   const playCtx = {
     view: playlistId ? 'playlist' : state.activeView,
@@ -4153,16 +4191,16 @@ async function openSettingsModal(initialTab = 'appearance') {
           <button class="pill-cta" id="sOpenTransferBtn">Открыть перенос</button>
         </div>
 
-        <div class="setting-row" style="align-items:flex-start">
-          <div style="flex:1;min-width:0">
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.6')})</div>
+        <div class="setting-row setting-row-col">
+          <div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.7')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
-            ${latestUpdateInfo && latestUpdateInfo.has_update && latestUpdateInfo.notes ? `<div class="update-notes-box" id="sUpdateNotesBox">${esc(latestUpdateInfo.notes)}</div>` : '<div class="update-notes-box hidden" id="sUpdateNotesBox"></div>'}
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+          <div class="setting-row-actions">
             <button class="pill-secondary" id="sCheckUpdateBtn">Проверить</button>
             <button class="pill-cta ${latestUpdateInfo && latestUpdateInfo.has_update ? '' : 'hidden'}" id="sInstallUpdateBtn">${latestUpdateInfo && latestUpdateInfo.has_update ? `Обновить до v${esc(latestUpdateInfo.latest_version || '')}` : 'Обновить'}</button>
           </div>
+          ${latestUpdateInfo && latestUpdateInfo.has_update && latestUpdateInfo.notes ? `<div class="update-notes-box" id="sUpdateNotesBox">${esc(latestUpdateInfo.notes)}</div>` : '<div class="update-notes-box hidden" id="sUpdateNotesBox"></div>'}
         </div>
 
         <div class="setting-row" style="border-bottom:none">
@@ -4324,7 +4362,7 @@ async function openSettingsModal(initialTab = 'appearance') {
             }
             instBtn.classList.remove('hidden');
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.6'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.7'}`;
             instBtn.classList.add('hidden');
             if (notesBox) notesBox.classList.add('hidden');
           }

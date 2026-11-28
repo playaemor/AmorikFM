@@ -52,7 +52,7 @@ jobs:
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "2.1.6"
+          $ver = "2.1.7"
           if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $ver = $matches[1] }
           $root = (Get-Location).Path
           $lines = @(
@@ -72,6 +72,9 @@ jobs:
             'Compression=lzma2',
             'SolidCompression=yes',
             'WizardStyle=modern',
+            'CloseApplications=force',
+            'CloseApplicationsFilter=*.exe',
+            'RestartApplications=yes',
             '',
             '[Languages]',
             'Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"',

@@ -1275,6 +1275,10 @@ async fn stream_track_video(
         Err(_) => true,
     };
     if need_retry {
+        state
+            .media
+            .invalidate_cached_remote(&format!("video:track:{id}"))
+            .await;
         if let Ok(Some(tr)) = state.db.get_track(id).await {
             if let Some(url) = tr.source_url {
                 state
@@ -2466,18 +2470,105 @@ async fn install_app_update(
     let setup_path = std::env::temp_dir().join("AmorikFM_Setup_update.exe");
     tokio::fs::write(&setup_path, &bytes).await?;
 
-    let target_dir = state.paths.root_dir.to_string_lossy().to_string();
-    std::process::Command::new(&setup_path)
-        .arg("/SILENT")
-        .arg("/SP-")
-        .arg("/CLOSEAPPLICATIONS")
-        .arg("/RESTARTAPPLICATIONS")
-        .arg(format!("/DIR={target_dir}"))
-        .spawn()
-        .map_err(|e| AppError::internal(format!("Не удалось запустить установщик: {e}")))?;
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .filter(|d| {
+            let low = d.to_string_lossy().to_lowercase();
+            !low.contains("\\target\\") && !low.ends_with("\\target")
+        })
+        .unwrap_or_else(|| state.paths.root_dir.clone());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .filter(|n| n.eq_ignore_ascii_case("AmorikFMServer.exe"))
+            .unwrap_or_else(|| "AmorikFM.exe".to_string());
+
+        let cur_pid = std::process::id();
+        let target_dir = install_dir
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_string();
+        let setup_str = setup_path.to_string_lossy().to_string();
+        let ps_escape = |s: &str| s.replace('\'', "''");
+
+        let ps_script = format!(
+            "$pidToWait = {pid}\r\n\
+             $installDir = '{dir}'\r\n\
+             $setupExe = '{setup}'\r\n\
+             $relaunchName = '{exe}'\r\n\
+             $deadline = (Get-Date).AddSeconds(10)\r\n\
+             while ((Get-Date) -lt $deadline) {{\r\n\
+               if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+               Start-Sleep -Milliseconds 150\r\n\
+             }}\r\n\
+             $normDir = $installDir.TrimEnd('\\').ToLowerInvariant()\r\n\
+             Get-Process -ErrorAction SilentlyContinue | Where-Object {{\r\n\
+               $_.ProcessName -in @('AmorikFM', 'AmorikFMServer')\r\n\
+             }} | ForEach-Object {{\r\n\
+               try {{\r\n\
+                 $p = $_.Path\r\n\
+                 if ($p -and $p.ToLowerInvariant().StartsWith($normDir)) {{\r\n\
+                   Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue\r\n\
+                 }}\r\n\
+               }} catch {{}}\r\n\
+             }}\r\n\
+             Start-Sleep -Milliseconds 400\r\n\
+             Start-Process -FilePath $setupExe -ArgumentList @('/SILENT', '/SP-', '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS', '/NORESTART', \"/DIR=$installDir\") -Wait\r\n\
+             Start-Sleep -Milliseconds 300\r\n\
+             $launchExe = Join-Path $installDir $relaunchName\r\n\
+             if (-not (Test-Path $launchExe)) {{ $launchExe = Join-Path $installDir 'AmorikFM.exe' }}\r\n\
+             if (Test-Path $launchExe) {{\r\n\
+               $procName = [System.IO.Path]::GetFileNameWithoutExtension($launchExe)\r\n\
+               $running = Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object {{\r\n\
+                 try {{ $_.Path -and $_.Path.ToLowerInvariant().StartsWith($normDir) }} catch {{ $false }}\r\n\
+               }}\r\n\
+               if (-not $running) {{ Start-Process -FilePath $launchExe }}\r\n\
+             }}\r\n",
+            pid = cur_pid,
+            dir = ps_escape(&target_dir),
+            setup = ps_escape(&setup_str),
+            exe = ps_escape(&exe_name),
+        );
+        let ps_path = std::env::temp_dir().join("amorikfm_apply_update.ps1");
+        tokio::fs::write(&ps_path, ps_script.as_bytes()).await?;
+
+        std::process::Command::new("powershell.exe")
+            .arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-WindowStyle")
+            .arg("Hidden")
+            .arg("-File")
+            .arg(&ps_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| AppError::internal(format!("Не удалось запустить установщик: {e}")))?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let target_dir = install_dir.to_string_lossy().to_string();
+        std::process::Command::new(&setup_path)
+            .arg("/SILENT")
+            .arg("/SP-")
+            .arg("/CLOSEAPPLICATIONS")
+            .arg("/FORCECLOSEAPPLICATIONS")
+            .arg("/RESTARTAPPLICATIONS")
+            .arg(format!("/DIR={target_dir}"))
+            .spawn()
+            .map_err(|e| AppError::internal(format!("Не удалось запустить установщик: {e}")))?;
+    }
 
     tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         std::process::exit(0);
     });
 

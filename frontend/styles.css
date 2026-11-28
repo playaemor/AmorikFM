@@ -892,6 +892,42 @@ body.has-backdrop .hero-header {
   margin-bottom: 6px;
 }
 
+.track-table-head .sort-col-btn {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  padding: 4px 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  transition: color 0.15s ease;
+}
+
+.track-table-head .sort-col-btn:hover {
+  color: var(--text-primary);
+}
+
+.track-table-head .sort-col-btn.is-sorted {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.track-table-head .sort-col-center {
+  justify-content: center;
+}
+
+.track-table-head .sort-col-right {
+  justify-content: flex-end;
+  text-align: right;
+}
+
 .track-row {
   display: grid;
   grid-template-columns: 38px minmax(0, 1fr) 98px 136px 50px;
@@ -1870,19 +1906,46 @@ body.perf-mode .lyrics-modal-box {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
   padding: 12px 0;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.setting-row > div:first-child {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.setting-row.setting-row-col {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.setting-row.setting-row-col > div:first-child {
+  flex: none;
+  width: 100%;
+}
+
+.setting-row-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
 }
 
 .setting-row-title {
   font-size: 14px;
   font-weight: 600;
+  word-break: break-word;
 }
 .setting-row-desc {
   font-size: 12.5px;
   color: var(--text-secondary);
   margin-top: 2px;
+  line-height: 1.4;
+  word-break: break-word;
 }
 
 .theme-grid {
@@ -2200,15 +2263,19 @@ body.perf-mode .lyrics-modal-box {
   color: var(--text-primary);
 }
 .update-notes-box {
-  margin-top: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 4px;
   padding: 12px 14px;
   border-radius: var(--radius-sm);
   background: rgba(128, 128, 140, 0.1);
   border: 1px solid var(--border-subtle);
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: 12.5px;
+  line-height: 1.5;
   white-space: pre-wrap;
-  max-height: 240px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-height: 200px;
   overflow-y: auto;
   color: var(--text-primary);
 }
@@ -2404,6 +2471,13 @@ body.perf-mode .lyrics-modal-box {
     text-align: center;
     padding: 20px 16px;
   }
+  .modal-backdrop {
+    padding: 12px 10px max(24px, env(safe-area-inset-bottom));
+  }
+  .modal-dialog {
+    padding: 18px 14px;
+    max-height: 82vh;
+  }
   .hero-cover-wrap {
     width: 165px;
     height: 165px;
@@ -2419,10 +2493,10 @@ body.perf-mode .lyrics-modal-box {
   }
   .track-table-head .col-source,
   .track-row .track-source-col {
-    display: none;
+    display: none !important;
   }
   .track-table-head, .track-row {
-    grid-template-columns: 28px minmax(0, 1fr) auto 42px;
+    grid-template-columns: 36px minmax(0, 1fr) auto 58px;
     gap: 8px;
     padding: 8px 8px;
   }
@@ -2580,11 +2654,11 @@ body.perf-mode .lyrics-modal-box {
 @container tracktable (max-width: 539px) {
   .track-table-head .col-source,
   .track-row .track-source-col {
-    display: none;
+    display: none !important;
   }
   .track-table-head,
   .track-row {
-    grid-template-columns: 28px minmax(0, 1fr) auto 42px;
+    grid-template-columns: 36px minmax(0, 1fr) auto 58px;
     gap: 8px;
     padding: 8px;
   }
