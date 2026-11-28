@@ -33,8 +33,8 @@ android {
         applicationId = "com.amorikfm.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.1.0"
+        versionCode = 3
+        versionName = "2.1.1"
         multiDexEnabled = true
     }
 

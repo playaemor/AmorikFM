@@ -995,6 +995,10 @@ fn ensure_extra_columns(conn: &Connection) -> Result<(), AppError> {
     if !pl_cols.contains("cover_remote_url") {
         conn.execute("ALTER TABLE playlists ADD COLUMN cover_remote_url TEXT", [])?;
     }
+    let _ = conn.execute(
+        "UPDATE playlists SET description = '' WHERE description LIKE 'Импортировано (%)' OR description LIKE '%(spotify_import)%'",
+        [],
+    );
     Ok(())
 }
 

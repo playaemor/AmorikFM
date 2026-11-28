@@ -23,19 +23,31 @@ import kotlin.concurrent.thread
 data class BatchJobState(
     val jobId: String,
     val label: String,
-    val total: Int,
+    @Volatile var total: Int,
     @Volatile var completed: Int = 0,
     @Volatile var failed: Int = 0,
     @Volatile var currentTrack: String? = null,
-    @Volatile var done: Boolean = false
+    @Volatile var done: Boolean = false,
+    val jobType: String = "cache",
+    @Volatile var percent: Int = 0,
+    @Volatile var statusText: String = "",
+    @Volatile var playlistId: Long? = null,
+    @Volatile var followUpJobId: String? = null,
+    @Volatile var error: String? = null
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("job_id", jobId)
+        .put("job_type", jobType)
         .put("label", label)
         .put("total", total)
         .put("completed", completed)
         .put("failed", failed)
+        .put("percent", percent)
+        .put("status_text", statusText)
         .put("current_track", currentTrack ?: JSONObject.NULL)
+        .put("playlist_id", playlistId ?: JSONObject.NULL)
+        .put("follow_up_job_id", followUpJobId ?: JSONObject.NULL)
+        .put("error", error ?: JSONObject.NULL)
         .put("errors", JSONArray())
         .put("done", done)
 }
@@ -190,7 +202,7 @@ class LocalHttpServer(
                         JSONObject()
                             .put("ok", true)
                             .put("app", "AmorikFM")
-                            .put("version", "2.1.0")
+                            .put("version", "2.1.1")
                             .put("ytdlp", true)
                             .put("ffmpeg", true)
                             .put("track_count", tracks.length())
@@ -480,62 +492,73 @@ class LocalHttpServer(
 
                 p == "/api/media/import-url" && req.method == "POST" -> {
                     val b = JSONObject(String(req.body, Charsets.UTF_8))
-                    val info = media.inspectUrl(b.optString("url", ""))
-                    var plId = if (b.has("playlist_id") && !b.isNull("playlist_id")) b.getLong("playlist_id") else null
-                    val newName = if (b.has("new_playlist_name") && !b.isNull("new_playlist_name")) b.optString("new_playlist_name") else null
-                    if (plId == null && (info.optString("kind") == "playlist" || !newName.isNullOrBlank())) {
-                        val plTitle = newName?.takeIf { it.isNotBlank() } ?: info.optString("title", "Плейлист")
-                        val covFile = media.downloadCoverImage(if (info.isNull("cover_url")) null else info.optString("cover_url"), "pl_${UUID.randomUUID().toString().take(8)}")
-                        plId = db.createPlaylist(plTitle, "Импорт", info.optString("author", "Импорт"), covFile).getLong("id")
+                    val rawUrl = b.optString("url", "")
+                    if (media.classifyUrl(rawUrl) == "unknown") {
+                        return sendErr(out, 400, "Укажите корректную ссылку (http:// или https://)")
                     }
-                    val autoCache = if (b.has("auto_cache") && !b.isNull("auto_cache")) b.getBoolean("auto_cache") else settings.load().optBoolean("auto_download", false)
-                    val items = info.optJSONArray("items") ?: JSONArray()
-                    val parsedList = (0 until items.length()).map { i ->
-                        val it = items.getJSONObject(i)
-                        MediaItem(
-                            platform = it.optString("platform", "youtube"),
-                            sourceId = it.optString("source_id", ""),
-                            sourceUrl = if (it.isNull("source_url")) null else it.optString("source_url"),
-                            sourceTitle = it.optString("source_title", it.optString("title")),
-                            uploader = it.optString("uploader", ""),
-                            title = it.optString("title", "Трек"),
-                            artist = it.optString("artist", ""),
-                            durationMs = it.optLong("duration_ms", 0L),
-                            thumbnail = if (it.isNull("thumbnail")) null else it.optString("thumbnail"),
-                            spotifyId = if (it.isNull("spotify_id")) null else it.optString("spotify_id")
+                    if (b.optBoolean("async_job", false)) {
+                        val jid = UUID.randomUUID().toString().replace("-", "").take(12)
+                        val initPlId = if (b.has("playlist_id") && !b.isNull("playlist_id")) b.getLong("playlist_id") else null
+                        val job = BatchJobState(
+                            jobId = jid,
+                            label = "Импорт по ссылке",
+                            total = 0,
+                            jobType = "import",
+                            percent = 5,
+                            statusText = "Подключение к источнику...",
+                            playlistId = initPlId
                         )
-                    }
-                    val isSingle = parsedList.size == 1
-                    val imported = importEntriesConcurrent(parsedList, plId, autoCache && isSingle)
-                    var jobId: String? = null
-                    if (autoCache && !isSingle && imported.length() > 0) {
-                        val uncached = (0 until imported.length()).mapNotNull { idx ->
-                            val t = imported.getJSONObject(idx)
-                            if (!t.optBoolean("is_cached")) t.getLong("id") else null
+                        jobs[jid] = job
+                        pool.execute {
+                            try {
+                                runImportUrlCore(b, job)
+                            } catch (t: Throwable) {
+                                job.error = t.message ?: "Ошибка импорта"
+                                job.statusText = job.error ?: "Ошибка импорта"
+                                job.currentTrack = null
+                                job.percent = 100
+                                job.done = true
+                            }
                         }
-                        if (uncached.isNotEmpty()) jobId = startBatchJob(uncached, info.optString("title", "Импорт"))
+                        sendJson(out, 200, JSONObject().put("job_id", jid).put("async_job", true))
+                    } else {
+                        sendJson(out, 200, runImportUrlCore(b, null))
                     }
-                    triggerBgDrivePush()
-                    sendJson(
-                        out, 200,
-                        JSONObject().put("kind", info.optString("kind")).put("playlist_id", plId ?: JSONObject.NULL)
-                            .put("tracks", imported).put("job_id", jobId ?: JSONObject.NULL)
-                    )
                 }
 
                 p == "/api/media/import-text" && req.method == "POST" -> {
                     val b = JSONObject(String(req.body, Charsets.UTF_8))
                     val parsed = media.parseImportText(b.optString("text", ""))
                     if (parsed.isEmpty()) return sendErr(out, 400, "Не найдено строк для импорта")
-                    val plId = if (b.has("playlist_id") && !b.isNull("playlist_id")) b.getLong("playlist_id") else {
-                        db.createPlaylist(b.optString("new_playlist_name", "Импорт списка").ifBlank { "Импорт списка" }, "Импортировано списком", "Импорт").getLong("id")
+                    if (b.optBoolean("async_job", false)) {
+                        val jid = UUID.randomUUID().toString().replace("-", "").take(12)
+                        val initPlId = if (b.has("playlist_id") && !b.isNull("playlist_id")) b.getLong("playlist_id") else null
+                        val label = b.optString("new_playlist_name", "Импорт списка").ifBlank { "Импорт списка" }
+                        val job = BatchJobState(
+                            jobId = jid,
+                            label = label,
+                            total = parsed.size,
+                            jobType = "import",
+                            percent = 10,
+                            statusText = "Импорт списка: 0 из ${parsed.size}",
+                            playlistId = initPlId
+                        )
+                        jobs[jid] = job
+                        pool.execute {
+                            try {
+                                runImportTextCore(b, parsed, job)
+                            } catch (t: Throwable) {
+                                job.error = t.message ?: "Ошибка импорта"
+                                job.statusText = job.error ?: "Ошибка импорта"
+                                job.currentTrack = null
+                                job.percent = 100
+                                job.done = true
+                            }
+                        }
+                        sendJson(out, 200, JSONObject().put("job_id", jid).put("async_job", true))
+                    } else {
+                        sendJson(out, 200, runImportTextCore(b, parsed, null))
                     }
-                    val entries = parsed.map { (artist, title, dur) ->
-                        MediaItem("spotify_import", "", null, title, artist, title, artist.ifEmpty { "Неизвестный исполнитель" }, dur, null)
-                    }
-                    val imported = importEntriesConcurrent(entries, plId, false)
-                    triggerBgDrivePush()
-                    sendJson(out, 200, JSONObject().put("kind", "playlist").put("playlist_id", plId).put("tracks", imported))
                 }
 
                 p == "/api/media/preview" -> {
@@ -681,8 +704,102 @@ class LocalHttpServer(
         }
     }
 
-    private fun importEntriesConcurrent(entries: List<MediaItem>, playlistId: Long?, autoCache: Boolean): JSONArray {
+    private fun runImportUrlCore(b: JSONObject, job: BatchJobState?): JSONObject {
+        job?.let {
+            it.percent = 10
+            it.statusText = "Чтение ссылки и списка треков..."
+        }
+        val info = media.inspectUrl(b.optString("url", ""))
+        var plId = if (b.has("playlist_id") && !b.isNull("playlist_id")) b.getLong("playlist_id") else null
+        val newName = if (b.has("new_playlist_name") && !b.isNull("new_playlist_name")) b.optString("new_playlist_name") else null
+        val items = info.optJSONArray("items") ?: JSONArray()
+        job?.let {
+            it.total = items.length()
+            it.percent = 20
+            it.statusText = if (items.length() > 1) "Найдено треков: ${items.length()}. Подготовка..." else "Подготовка трека..."
+        }
+        if (plId == null && (info.optString("kind") == "playlist" || !newName.isNullOrBlank())) {
+            val plTitle = newName?.takeIf { it.isNotBlank() } ?: info.optString("title", "Плейлист")
+            val covFile = media.downloadCoverImage(if (info.isNull("cover_url")) null else info.optString("cover_url"), "pl_${UUID.randomUUID().toString().take(8)}")
+            plId = db.createPlaylist(plTitle, "", info.optString("author", "Импорт"), covFile).getLong("id")
+        }
+        job?.let {
+            it.playlistId = plId
+            it.percent = 25
+            it.statusText = "Импорт треков: 0 из ${items.length().coerceAtLeast(1)}"
+        }
+        val autoCache = if (b.has("auto_cache") && !b.isNull("auto_cache")) b.getBoolean("auto_cache") else settings.load().optBoolean("auto_download", false)
+        val parsedList = (0 until items.length()).map { i ->
+            val it = items.getJSONObject(i)
+            MediaItem(
+                platform = it.optString("platform", "youtube"),
+                sourceId = it.optString("source_id", ""),
+                sourceUrl = if (it.isNull("source_url")) null else it.optString("source_url"),
+                sourceTitle = it.optString("source_title", it.optString("title")),
+                uploader = it.optString("uploader", ""),
+                title = it.optString("title", "Трек"),
+                artist = it.optString("artist", ""),
+                durationMs = it.optLong("duration_ms", 0L),
+                thumbnail = if (it.isNull("thumbnail")) null else it.optString("thumbnail"),
+                spotifyId = if (it.isNull("spotify_id")) null else it.optString("spotify_id")
+            )
+        }
+        val isSingle = parsedList.size == 1
+        val imported = importEntriesConcurrent(parsedList, plId, autoCache && isSingle, job)
+        var followJobId: String? = null
+        if (autoCache && !isSingle && imported.length() > 0) {
+            val uncached = (0 until imported.length()).mapNotNull { idx ->
+                val t = imported.getJSONObject(idx)
+                if (!t.optBoolean("is_cached")) t.getLong("id") else null
+            }
+            if (uncached.isNotEmpty()) followJobId = startBatchJob(uncached, info.optString("title", "Импорт"))
+        }
+        job?.let {
+            it.completed = imported.length()
+            it.percent = 100
+            it.currentTrack = null
+            it.playlistId = plId
+            it.followUpJobId = followJobId
+            it.statusText = "Импортировано треков: ${imported.length()}"
+            it.done = true
+        }
+        triggerBgDrivePush()
+        return JSONObject().put("kind", info.optString("kind")).put("playlist_id", plId ?: JSONObject.NULL)
+            .put("tracks", imported).put("job_id", followJobId ?: JSONObject.NULL)
+    }
+
+    private fun runImportTextCore(b: JSONObject, parsed: List<Triple<String, String, Long>>, job: BatchJobState?): JSONObject {
+        val plId = if (b.has("playlist_id") && !b.isNull("playlist_id")) b.getLong("playlist_id") else {
+            db.createPlaylist(b.optString("new_playlist_name", "Импорт списка").ifBlank { "Импорт списка" }, "", "Импорт").getLong("id")
+        }
+        job?.let {
+            it.playlistId = plId
+            it.total = parsed.size
+            it.percent = 20
+        }
+        val entries = parsed.map { (artist, title, dur) ->
+            MediaItem("spotify_import", "", null, title, artist, title, artist.ifEmpty { "Неизвестный исполнитель" }, dur, null)
+        }
+        val imported = importEntriesConcurrent(entries, plId, false, job)
+        job?.let {
+            it.completed = imported.length()
+            it.percent = 100
+            it.currentTrack = null
+            it.statusText = "Импортировано треков: ${imported.length()}"
+            it.done = true
+        }
+        triggerBgDrivePush()
+        return JSONObject().put("kind", "playlist").put("playlist_id", plId).put("tracks", imported)
+    }
+
+    private fun importEntriesConcurrent(
+        entries: List<MediaItem>,
+        playlistId: Long?,
+        autoCache: Boolean,
+        job: BatchJobState? = null
+    ): JSONArray {
         if (entries.isEmpty()) return JSONArray()
+        val total = entries.size.coerceAtLeast(1)
         val workers = minOf(6, entries.size)
         val exec = Executors.newFixedThreadPool(workers)
         val latch = CountDownLatch(entries.size)
@@ -714,8 +831,25 @@ class LocalHttpServer(
                         }
                     }
                     resolved[i] = finalEntry
+                    job?.let { j ->
+                        synchronized(j) {
+                            j.completed++
+                            j.currentTrack = "${finalEntry.artist} — ${finalEntry.title}"
+                            val doneCnt = j.completed + j.failed
+                            j.percent = (25 + ((doneCnt * 70) / total)).coerceAtMost(95)
+                            j.statusText = "Импорт треков: $doneCnt из $total"
+                        }
+                    }
                 } catch (_: Throwable) {
                     resolved[i] = raw
+                    job?.let { j ->
+                        synchronized(j) {
+                            j.failed++
+                            val doneCnt = j.completed + j.failed
+                            j.percent = (25 + ((doneCnt * 70) / total)).coerceAtMost(95)
+                            j.statusText = "Импорт треков: $doneCnt из $total"
+                        }
+                    }
                 } finally {
                     latch.countDown()
                 }
@@ -795,9 +929,19 @@ class LocalHttpServer(
                         try {
                             db.getTrack(tid)?.let { job.currentTrack = "${it.optString("artist")} — ${it.optString("title")}" }
                             media.cacheTrackAudio(tid)
-                            synchronized(job) { job.completed++ }
+                            synchronized(job) {
+                                job.completed++
+                                val doneCnt = job.completed + job.failed
+                                job.percent = ((doneCnt * 100) / job.total.coerceAtLeast(1)).coerceAtMost(100)
+                                job.statusText = "$doneCnt из ${job.total}"
+                            }
                         } catch (_: Throwable) {
-                            synchronized(job) { job.failed++ }
+                            synchronized(job) {
+                                job.failed++
+                                val doneCnt = job.completed + job.failed
+                                job.percent = ((doneCnt * 100) / job.total.coerceAtLeast(1)).coerceAtMost(100)
+                                job.statusText = "$doneCnt из ${job.total}"
+                            }
                         } finally {
                             latch.countDown()
                         }
@@ -806,6 +950,8 @@ class LocalHttpServer(
                 latch.await(30, TimeUnit.MINUTES)
                 exec.shutdown()
                 job.currentTrack = null
+                job.percent = 100
+                job.statusText = "Скачано ${job.completed} из ${job.total}"
                 job.done = true
             }
         }
@@ -931,7 +1077,7 @@ class LocalHttpServer(
     }
 
     private fun checkGithubUpdate(): JSONObject {
-        val curVer = "2.1.0"
+        val curVer = "2.1.1"
         val client = OkHttpDownloader.getInstance().client
         runCatching {
             val req = Request.Builder()
@@ -993,7 +1139,7 @@ class LocalHttpServer(
         val dlClient = OkHttpDownloader.getInstance().client.newBuilder()
             .readTimeout(180, TimeUnit.SECONDS)
             .build()
-        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.0").build()
+        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.1").build()
         dlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Ошибка скачивания APK (HTTP ${resp.code})")
             resp.body?.byteStream()?.use { inp ->

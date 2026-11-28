@@ -303,61 +303,261 @@ impl MediaService {
     pub async fn inspect_url(&self, raw_url: &str) -> Result<InspectResponse, AppError> {
         let clean = raw_url.trim();
         let kind = classify_url(clean);
+        if kind == "unknown" {
+            return Err(AppError::bad_request("Укажите корректную ссылку (http:// или https://)"));
+        }
         if kind == "spotify_track" || kind == "spotify_playlist" {
             return self.inspect_spotify_embed(clean, kind).await;
         }
 
-        let is_playlist = kind == "youtube_playlist" || kind == "soundcloud_playlist";
+        if let Some(direct) = self.try_inspect_direct_audio(clean).await {
+            return Ok(direct);
+        }
+
         let mut args = vec!["--dump-single-json".to_string(), "--flat-playlist".to_string()];
-        if !is_playlist {
+        if kind == "youtube_track" || kind == "soundcloud_track" {
             args.push("--no-playlist".to_string());
         }
         args.push(clean.to_string());
 
-        let raw = self.run_ytdlp(&args, 60).await?;
-        let data: Value = serde_json::from_str(&raw)?;
+        match self.run_ytdlp(&args, 60).await {
+            Ok(raw) => {
+                let data: Value = serde_json::from_str(&raw)?;
+                let hint = infer_platform_from_url_and_json(clean, Some(&data));
 
-        if data.get("_type").and_then(|v| v.as_str()) == Some("playlist") {
-            if let Some(entries_arr) = data.get("entries").and_then(|v| v.as_array()) {
-                let hint = if clean.to_lowercase().contains("soundcloud") {
-                    "soundcloud"
-                } else {
-                    "youtube"
-                };
-                let items: Vec<MediaEntry> = entries_arr
-                    .iter()
-                    .filter(|e| {
-                        e.get("id").is_some() || e.get("url").is_some() || e.get("webpage_url").is_some()
-                    })
-                    .map(|e| normalize_entry(e, Some(hint)))
-                    .collect();
-                let cover = pick_thumbnail(&data, hint)
-                    .or_else(|| items.first().and_then(|i| i.thumbnail.clone()));
-                return Ok(InspectResponse {
-                    kind: "playlist".to_string(),
-                    platform: hint.to_string(),
-                    title: data["title"]
-                        .as_str()
-                        .unwrap_or("Импортированный плейлист")
-                        .to_string(),
-                    author: data["uploader"]
-                        .as_str()
-                        .or_else(|| data["channel"].as_str())
-                        .unwrap_or("Внешний плейлист")
-                        .to_string(),
-                    cover_url: cover,
-                    items,
-                });
+                if data.get("_type").and_then(|v| v.as_str()) == Some("playlist") {
+                    if let Some(entries_arr) = data.get("entries").and_then(|v| v.as_array()) {
+                        let items: Vec<MediaEntry> = entries_arr
+                            .iter()
+                            .filter(|e| {
+                                e.get("id").is_some() || e.get("url").is_some() || e.get("webpage_url").is_some()
+                            })
+                            .map(|e| normalize_entry(e, Some(hint)))
+                            .collect();
+                        if !items.is_empty() {
+                            let cover = pick_thumbnail(&data, hint)
+                                .or_else(|| items.first().and_then(|i| i.thumbnail.clone()));
+                            return Ok(InspectResponse {
+                                kind: "playlist".to_string(),
+                                platform: hint.to_string(),
+                                title: data["title"]
+                                    .as_str()
+                                    .unwrap_or("Импортированный плейлист")
+                                    .to_string(),
+                                author: data["uploader"]
+                                    .as_str()
+                                    .or_else(|| data["channel"].as_str())
+                                    .unwrap_or("Внешний плейлист")
+                                    .to_string(),
+                                cover_url: cover,
+                                items,
+                            });
+                        }
+                    }
+                }
+
+                let mut entry = normalize_entry(&data, Some(hint));
+                if entry.source_url.as_deref().unwrap_or("").is_empty() {
+                    entry.source_url = Some(clean.to_string());
+                }
+                Ok(InspectResponse {
+                    kind: "track".to_string(),
+                    platform: entry.platform.clone(),
+                    title: entry.title.clone(),
+                    author: entry.artist.clone(),
+                    cover_url: entry.thumbnail.clone(),
+                    items: vec![entry],
+                })
+            }
+            Err(yt_err) => {
+                if kind == "generic_url" {
+                    if let Some(page_audio) = self.try_inspect_html_audio(clean).await {
+                        return Ok(page_audio);
+                    }
+                    return Err(AppError::bad_gateway(
+                        "По этой ссылке не найден поддерживаемый трек или плейлист",
+                    ));
+                }
+                Err(yt_err)
             }
         }
+    }
 
-        let entry = normalize_entry(&data, None);
-        Ok(InspectResponse {
+    async fn try_inspect_direct_audio(&self, clean: &str) -> Option<InspectResponse> {
+        let parsed = Url::parse(clean).ok()?;
+        let path_low = parsed.path().to_lowercase();
+        let has_audio_ext = [".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac"]
+            .iter()
+            .any(|ext| path_low.ends_with(ext));
+        let mut is_audio = false;
+        if has_audio_ext {
+            is_audio = true;
+        } else if classify_url(clean) == "generic_url" {
+            if let Ok(resp) = self.http.head(clean).send().await {
+                if resp.status().is_success() {
+                    let ct = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if ct.starts_with("audio/") || ct == "application/ogg" {
+                        is_audio = true;
+                    }
+                }
+            }
+        }
+        if !is_audio {
+            return None;
+        }
+        let host = parsed.host_str().unwrap_or("Интернет").to_string();
+        let file_name = parsed
+            .path_segments()
+            .and_then(|s| s.last())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Аудио по ссылке");
+        let base_title = file_name
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(file_name)
+            .replace(['_', '-'], " ")
+            .trim()
+            .to_string();
+        let (artist, title) = split_artist_title(&base_title, &host, "web");
+        let entry = MediaEntry {
+            platform: "web".to_string(),
+            source_id: sha16(clean),
+            source_url: Some(clean.to_string()),
+            source_title: base_title,
+            uploader: host.clone(),
+            title: title.clone(),
+            artist: artist.clone(),
+            duration_ms: 0,
+            thumbnail: None,
+            spotify_id: None,
+            view_count: 0,
+            description: String::new(),
+        };
+        Some(InspectResponse {
             kind: "track".to_string(),
-            platform: entry.platform.clone(),
-            title: entry.title.clone(),
-            author: entry.artist.clone(),
-            cover_url: entry.thumbnail.clone(),
+            platform: "web".to_string(),
+            title,
+            author: artist,
+            cover_url: None,
+            items: vec![entry],
+        })
+    }
+
+    async fn try_inspect_html_audio(&self, clean: &str) -> Option<InspectResponse> {
+        let base_url = Url::parse(clean).ok()?;
+        let resp = self.http.get(clean).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        if ct.starts_with("audio/") || ct == "application/ogg" {
+            return self.try_inspect_direct_audio_from_headers(clean, &base_url);
+        }
+        let html = resp.text().await.ok()?;
+        static RE_OG_AUDIO: OnceLock<Regex> = OnceLock::new();
+        static RE_AUDIO_SRC: OnceLock<Regex> = OnceLock::new();
+        static RE_OG_TITLE: OnceLock<Regex> = OnceLock::new();
+        static RE_OG_IMG: OnceLock<Regex> = OnceLock::new();
+        static RE_TITLE: OnceLock<Regex> = OnceLock::new();
+
+        let re_og_audio = RE_OG_AUDIO.get_or_init(|| {
+            Regex::new(r#"(?is)<meta[^>]+property=["']og:audio(?::url|:secure_url)?["'][^>]+content=["']([^"']+)["']"#).unwrap()
+        });
+        let re_audio_src = RE_AUDIO_SRC.get_or_init(|| {
+            Regex::new(r#"(?is)<(?:audio|source)[^>]+src=["']([^"']+)["']"#).unwrap()
+        });
+        let re_og_title = RE_OG_TITLE.get_or_init(|| {
+            Regex::new(r#"(?is)<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']"#).unwrap()
+        });
+        let re_og_img = RE_OG_IMG.get_or_init(|| {
+            Regex::new(r#"(?is)<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']"#).unwrap()
+        });
+        let re_title = RE_TITLE.get_or_init(|| Regex::new(r#"(?is)<title[^>]*>(.*?)</title>"#).unwrap());
+
+        let raw_audio = re_og_audio
+            .captures(&html)
+            .or_else(|| re_audio_src.captures(&html))
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())?;
+        let audio_url = base_url.join(&raw_audio).ok()?.to_string();
+        let host = base_url.host_str().unwrap_or("Интернет").to_string();
+        let raw_title = re_og_title
+            .captures(&html)
+            .or_else(|| re_title.captures(&html))
+            .and_then(|c| c.get(1))
+            .map(|m| clean_nbsp(m.as_str()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| host.clone());
+        let cover_url = re_og_img
+            .captures(&html)
+            .and_then(|c| c.get(1))
+            .and_then(|m| base_url.join(m.as_str().trim()).ok())
+            .map(|u| u.to_string());
+        let (artist, title) = split_artist_title(&raw_title, &host, "web");
+        let entry = MediaEntry {
+            platform: "web".to_string(),
+            source_id: sha16(&audio_url),
+            source_url: Some(audio_url),
+            source_title: raw_title,
+            uploader: host,
+            title: title.clone(),
+            artist: artist.clone(),
+            duration_ms: 0,
+            thumbnail: cover_url.clone(),
+            spotify_id: None,
+            view_count: 0,
+            description: String::new(),
+        };
+        Some(InspectResponse {
+            kind: "track".to_string(),
+            platform: "web".to_string(),
+            title,
+            author: artist,
+            cover_url,
+            items: vec![entry],
+        })
+    }
+
+    fn try_inspect_direct_audio_from_headers(&self, clean: &str, parsed: &Url) -> Option<InspectResponse> {
+        let host = parsed.host_str().unwrap_or("Интернет").to_string();
+        let raw_title = parsed
+            .path_segments()
+            .and_then(|s| s.last())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&host)
+            .to_string();
+        let (artist, title) = split_artist_title(&raw_title, &host, "web");
+        let entry = MediaEntry {
+            platform: "web".to_string(),
+            source_id: sha16(clean),
+            source_url: Some(clean.to_string()),
+            source_title: raw_title,
+            uploader: host,
+            title: title.clone(),
+            artist: artist.clone(),
+            duration_ms: 0,
+            thumbnail: None,
+            spotify_id: None,
+            view_count: 0,
+            description: String::new(),
+        };
+        Some(InspectResponse {
+            kind: "track".to_string(),
+            platform: "web".to_string(),
+            title,
+            author: artist,
+            cover_url: None,
             items: vec![entry],
         })
     }
@@ -376,6 +576,11 @@ impl MediaService {
         let embed_url = format!("https://open.spotify.com/embed/{entity_type}/{entity_id}");
         let payload = self.fetch_spotify_next_data(&embed_url).await?;
         let entity = &payload["props"]["pageProps"]["state"]["data"]["entity"];
+        if entity.is_null() {
+            return Err(AppError::bad_gateway(
+                "Spotify не вернул метаданные (проверьте доступность или используйте импорт списком)",
+            ));
+        }
 
         if kind == "spotify_track" {
             let imgs = entity["visualIdentity"]["image"].as_array();
@@ -386,6 +591,9 @@ impl MediaService {
             let title = clean_nbsp(entity["name"].as_str().or_else(|| entity["title"].as_str()).unwrap_or(""));
             let artist = clean_nbsp(entity["subtitle"].as_str().unwrap_or(""));
             let duration_ms = entity["duration"].as_i64().unwrap_or(0);
+            if title.is_empty() {
+                return Err(AppError::bad_gateway("Spotify не вернул данные трека"));
+            }
             return Ok(InspectResponse {
                 kind: "track".to_string(),
                 platform: "spotify_import".to_string(),
@@ -421,9 +629,14 @@ impl MediaService {
                     .and_then(|v| v["url"].as_str())
                     .map(String::from)
             });
-        let pl_title = clean_nbsp(entity["name"].as_str().unwrap_or("Плейлист Spotify"));
+        let pl_title = clean_nbsp(entity["name"].as_str().or_else(|| entity["title"].as_str()).unwrap_or("Плейлист Spotify"));
         let pl_author = clean_nbsp(entity["subtitle"].as_str().unwrap_or("Spotify"));
         let raw_tracks = entity["trackList"].as_array().cloned().unwrap_or_default();
+        if raw_tracks.is_empty() {
+            return Err(AppError::bad_gateway(
+                "Плейлист Spotify пуст или недоступен для чтения",
+            ));
+        }
 
         // Concurrently fetch per-track artwork from Spotify oEmbed / embed (never fall back to playlist cover)
         let sem = Arc::new(Semaphore::new(8));
@@ -486,32 +699,53 @@ impl MediaService {
     }
 
     async fn fetch_spotify_next_data(&self, embed_url: &str) -> Result<Value, AppError> {
-        let resp = self.http.get(embed_url).send().await?;
-        if !resp.status().is_success() {
-            return Err(AppError::bad_gateway(format!(
-                "Spotify недоступен ({})",
-                resp.status()
-            )));
+        // Spotify embed edge rejects generic desktop Chrome UA on some TLS stacks with a synthetic 404 page;
+        // identifying as the app client (or WindowsPowerShell fallback) yields full __NEXT_DATA__.
+        for ua in [
+            "AmorikFM/2.1.1",
+            "Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041",
+        ] {
+            let resp = self
+                .http
+                .get(embed_url)
+                .header(reqwest::header::USER_AGENT, ua)
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                continue;
+            }
+            let html = resp.text().await?;
+            let marker = "<script id=\"__NEXT_DATA__\" type=\"application/json\">";
+            let Some(pos) = html.find(marker) else {
+                continue;
+            };
+            let start = pos + marker.len();
+            let Some(rel_end) = html[start..].find("</script>") else {
+                continue;
+            };
+            let end = start + rel_end;
+            if let Ok(json_val) = serde_json::from_str::<Value>(&html[start..end]) {
+                if !json_val["props"]["pageProps"]["state"]["data"]["entity"].is_null() {
+                    return Ok(json_val);
+                }
+            }
         }
-        let html = resp.text().await?;
-        let marker = "<script id=\"__NEXT_DATA__\" type=\"application/json\">";
-        let start = html
-            .find(marker)
-            .ok_or_else(|| AppError::bad_gateway("Spotify вернул страницу без метаданных"))?
-            + marker.len();
-        let end = html[start..]
-            .find("</script>")
-            .ok_or_else(|| AppError::bad_gateway("Некорректный JSON Spotify"))?
-            + start;
-        let json_val: Value = serde_json::from_str(&html[start..end])?;
-        Ok(json_val)
+        Err(AppError::bad_gateway(
+            "Spotify не вернул метаданные — проверьте ссылку или доступность",
+        ))
     }
 
     pub async fn fetch_spotify_track_thumb(&self, track_id: &str) -> Result<Option<String>, AppError> {
         let oe = format!(
             "https://open.spotify.com/oembed?url=https://open.spotify.com/track/{track_id}"
         );
-        if let Ok(resp) = self.http.get(&oe).send().await {
+        if let Ok(resp) = self
+            .http
+            .get(&oe)
+            .header(reqwest::header::USER_AGENT, "AmorikFM/2.1.1")
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<Value>().await {
                     if let Some(t) = val["thumbnail_url"].as_str() {
@@ -868,6 +1102,31 @@ impl MediaService {
         let cache_key = format!("audio:{}:{}", source_url, data_saver);
         if let Some(cached) = self.get_cached_remote(&cache_key).await {
             return Ok(StreamTarget::Remote(cached));
+        }
+
+        if let Ok(parsed) = Url::parse(source_url) {
+            let path_low = parsed.path().to_lowercase();
+            let direct_ext = [
+                (".mp3", "audio/mpeg"),
+                (".m4a", "audio/mp4"),
+                (".aac", "audio/aac"),
+                (".ogg", "audio/ogg"),
+                (".opus", "audio/ogg"),
+                (".wav", "audio/wav"),
+                (".flac", "audio/flac"),
+            ]
+            .iter()
+            .find(|(ext, _)| path_low.ends_with(ext));
+            if let Some((_, mime)) = direct_ext {
+                let info = RemoteStreamInfo {
+                    url: source_url.to_string(),
+                    mime: (*mime).to_string(),
+                    headers: HashMap::new(),
+                    expires_at: chrono::Utc::now() + chrono::Duration::hours(2),
+                };
+                self.put_cached_remote(cache_key, info.clone()).await;
+                return Ok(StreamTarget::Remote(info));
+            }
         }
 
         let fmt = if data_saver {
@@ -1467,12 +1726,18 @@ pub fn classify_url(url: &str) -> &'static str {
     let Ok(parsed) = Url::parse(url.trim()) else {
         return "unknown";
     };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return "unknown";
+    }
     let host = parsed.host_str().unwrap_or("").to_lowercase();
     let path = parsed.path().to_lowercase();
-    let has_list = parsed.query_pairs().any(|(k, _)| k == "list");
+    let list_val = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "list")
+        .map(|(_, v)| v.to_string());
 
     if host.contains("spotify.com") {
-        if path.contains("/playlist/") {
+        if path.contains("/playlist/") || path.contains("/album/") || path.contains("/artist/") {
             return "spotify_playlist";
         }
         if path.contains("/track/") {
@@ -1481,7 +1746,10 @@ pub fn classify_url(url: &str) -> &'static str {
         return "unknown";
     }
     if host.contains("youtu.be") || host.contains("youtube.com") {
-        if path.starts_with("/playlist") && has_list {
+        let is_pl_list = list_val
+            .as_deref()
+            .is_some_and(|l| !path.starts_with("/watch") || l.starts_with("PL") || l.starts_with("OL"));
+        if path.starts_with("/playlist") || is_pl_list {
             return "youtube_playlist";
         }
         return "youtube_track";
@@ -1492,7 +1760,37 @@ pub fn classify_url(url: &str) -> &'static str {
         }
         return "soundcloud_track";
     }
-    "unknown"
+    "generic_url"
+}
+
+fn infer_platform_from_url_and_json(raw_url: &str, data: Option<&Value>) -> &'static str {
+    let ie = data
+        .and_then(|d| {
+            d["ie_key"]
+                .as_str()
+                .or_else(|| d["extractor_key"].as_str())
+                .or_else(|| d["extractor"].as_str())
+        })
+        .unwrap_or("")
+        .to_lowercase();
+    let low = raw_url.to_lowercase();
+    if ie.contains("soundcloud") || low.contains("soundcloud.com") {
+        "soundcloud"
+    } else if ie.contains("youtube") || low.contains("youtube.com") || low.contains("youtu.be") {
+        "youtube"
+    } else if ie.contains("bandcamp") || low.contains("bandcamp.com") {
+        "bandcamp"
+    } else if ie.contains("mixcloud") || low.contains("mixcloud.com") {
+        "mixcloud"
+    } else if ie.contains("vimeo") || low.contains("vimeo.com") {
+        "vimeo"
+    } else if ie.contains("vk") || low.contains("vk.com") || low.contains("vkvideo.ru") {
+        "vk"
+    } else if ie.contains("tiktok") || low.contains("tiktok.com") {
+        "tiktok"
+    } else {
+        "web"
+    }
 }
 
 pub fn is_youtube_url(url: &str) -> bool {
@@ -1580,23 +1878,31 @@ fn normalize_entry(entry: &Value, platform_hint: Option<&str>) -> MediaEntry {
     let ie_key = entry["ie_key"]
         .as_str()
         .or_else(|| entry["extractor_key"].as_str())
+        .or_else(|| entry["extractor"].as_str())
         .unwrap_or("")
         .to_lowercase();
     let webpage_url = entry["webpage_url"].as_str().unwrap_or("");
     let raw_url = entry["url"].as_str().unwrap_or("");
+    let url_hint = if !webpage_url.is_empty() { webpage_url } else { raw_url };
 
-    let platform = if ie_key.contains("soundcloud")
-        || webpage_url.contains("soundcloud.com")
-        || raw_url.contains("soundcloud.com")
-    {
+    let platform = if ie_key.contains("soundcloud") || url_hint.contains("soundcloud.com") {
         "soundcloud"
-    } else if ie_key.contains("youtube")
-        || webpage_url.contains("youtu")
-        || raw_url.contains("youtu")
-    {
+    } else if ie_key.contains("youtube") || url_hint.contains("youtu") {
         "youtube"
+    } else if ie_key.contains("bandcamp") || url_hint.contains("bandcamp.com") {
+        "bandcamp"
+    } else if ie_key.contains("mixcloud") || url_hint.contains("mixcloud.com") {
+        "mixcloud"
+    } else if ie_key.contains("vimeo") || url_hint.contains("vimeo.com") {
+        "vimeo"
+    } else if ie_key.contains("vk") || url_hint.contains("vk.com") || url_hint.contains("vkvideo.ru") {
+        "vk"
+    } else if ie_key.contains("tiktok") || url_hint.contains("tiktok.com") {
+        "tiktok"
+    } else if let Some(h) = platform_hint {
+        h
     } else {
-        platform_hint.unwrap_or("youtube")
+        "web"
     };
 
     let source_id = entry["id"].as_str().unwrap_or("").to_string();

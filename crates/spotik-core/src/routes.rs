@@ -197,6 +197,8 @@ struct ImportUrlPayload {
     playlist_id: Option<i64>,
     new_playlist_name: Option<String>,
     auto_cache: Option<bool>,
+    #[serde(default)]
+    async_job: bool,
 }
 
 #[derive(Deserialize)]
@@ -204,6 +206,8 @@ struct ImportTextPayload {
     text: String,
     playlist_id: Option<i64>,
     new_playlist_name: Option<String>,
+    #[serde(default)]
+    async_job: bool,
 }
 
 #[derive(Deserialize)]
@@ -249,11 +253,17 @@ struct UpdateSettingsPayload {
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchJob {
     pub job_id: String,
+    pub job_type: String,
     pub label: String,
     pub total: usize,
     pub completed: usize,
     pub failed: usize,
+    pub percent: u8,
+    pub status_text: String,
     pub current_track: Option<String>,
+    pub playlist_id: Option<i64>,
+    pub follow_up_job_id: Option<String>,
+    pub error: Option<String>,
     pub errors: Vec<Value>,
     pub done: bool,
 }
@@ -704,11 +714,17 @@ async fn start_batch_cache_job(
             job_id.clone(),
             BatchJob {
                 job_id: job_id.clone(),
+                job_type: "cache".to_string(),
                 label,
                 total,
                 completed: 0,
                 failed: 0,
+                percent: if total == 0 { 100 } else { 0 },
+                status_text: if total == 0 { "Готово".to_string() } else { format!("0 из {total}") },
                 current_track: None,
+                playlist_id: None,
+                follow_up_job_id: None,
+                error: None,
                 errors: Vec::new(),
                 done: total == 0,
             },
@@ -743,6 +759,9 @@ async fn start_batch_cache_job(
                                 j.errors.push(json!({ "track_id": tid, "error": err.message }));
                             }
                         }
+                        let done_cnt = j.completed + j.failed;
+                        j.percent = ((done_cnt * 100) / j.total.max(1)).min(100) as u8;
+                        j.status_text = format!("{done_cnt} из {}", j.total);
                     }
                 }));
             }
@@ -752,7 +771,9 @@ async fn start_batch_cache_job(
             let mut jobs = st.jobs.lock().await;
             if let Some(j) = jobs.get_mut(&jid) {
                 j.current_track = None;
+                j.percent = 100;
                 j.done = true;
+                j.status_text = format!("Скачано {} из {}", j.completed, j.total);
             }
         });
     }
@@ -1183,6 +1204,19 @@ async fn inspect_url(
     Ok(Json(json!(info)))
 }
 
+async fn update_import_job(
+    state: &Arc<AppState>,
+    job_id: Option<&str>,
+    f: impl FnOnce(&mut BatchJob),
+) {
+    if let Some(jid) = job_id {
+        let mut jobs = state.jobs.lock().await;
+        if let Some(job) = jobs.get_mut(jid) {
+            f(job);
+        }
+    }
+}
+
 async fn import_url(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<ImportUrlPayload>,
@@ -1190,10 +1224,79 @@ async fn import_url(
     let kind = classify_url(&payload.url);
     if kind == "unknown" {
         return Err(AppError::bad_request(
-            "Неизвестная ссылка — поддерживаются YouTube, SoundCloud и Spotify",
+            "Укажите корректную ссылку (http:// или https://)",
         ));
     }
+
+    if payload.async_job {
+        let jid = Uuid::new_v4().simple().to_string()[..10].to_string();
+        {
+            let mut jobs = state.jobs.lock().await;
+            jobs.insert(
+                jid.clone(),
+                BatchJob {
+                    job_id: jid.clone(),
+                    job_type: "import".to_string(),
+                    label: "Импорт по ссылке".to_string(),
+                    total: 0,
+                    completed: 0,
+                    failed: 0,
+                    percent: 5,
+                    status_text: "Подключение к источнику...".to_string(),
+                    current_track: None,
+                    playlist_id: payload.playlist_id,
+                    follow_up_job_id: None,
+                    error: None,
+                    errors: Vec::new(),
+                    done: false,
+                },
+            );
+        }
+        let st = state.clone();
+        let job_id_bg = jid.clone();
+        tokio::spawn(async move {
+            if let Err(err) = run_import_url_core(&st, payload, Some(&job_id_bg)).await {
+                update_import_job(&st, Some(&job_id_bg), |j| {
+                    j.error = Some(err.message.clone());
+                    j.status_text = err.message.clone();
+                    j.current_track = None;
+                    j.percent = 100;
+                    j.done = true;
+                })
+                .await;
+            }
+        });
+        return Ok(Json(json!({ "job_id": jid, "async_job": true })));
+    }
+
+    let val = run_import_url_core(&state, payload, None).await?;
+    Ok(Json(val))
+}
+
+async fn run_import_url_core(
+    state: &Arc<AppState>,
+    payload: ImportUrlPayload,
+    job_id: Option<&str>,
+) -> Result<Value, AppError> {
+    update_import_job(state, job_id, |j| {
+        j.percent = 10;
+        j.status_text = "Чтение ссылки и списка треков...".to_string();
+    })
+    .await;
+
     let info = state.media.inspect_url(&payload.url).await?;
+    let total_items = info.items.len();
+    update_import_job(state, job_id, |j| {
+        j.label = info.title.clone();
+        j.total = total_items;
+        j.percent = 20;
+        j.status_text = if total_items > 1 {
+            format!("Найдено треков: {total_items}. Создание плейлиста...")
+        } else {
+            "Подготовка трека...".to_string()
+        };
+    })
+    .await;
 
     let mut target_pl_id = payload.playlist_id;
     if target_pl_id.is_none() && (info.kind == "playlist" || payload.new_playlist_name.is_some()) {
@@ -1207,23 +1310,32 @@ async fn import_url(
             .await;
         let new_pl = state
             .db
-            .create_playlist(
-                pl_name,
-                format!("Импортировано ({})", info.platform),
-                info.author.clone(),
-                cover_file,
-            )
+            .create_playlist(pl_name, String::new(), info.author.clone(), cover_file)
             .await?;
         target_pl_id = Some(new_pl.id);
     }
+
+    update_import_job(state, job_id, |j| {
+        j.playlist_id = target_pl_id;
+        j.percent = 25;
+        j.status_text = format!("Импорт треков: 0 из {}", total_items.max(1));
+    })
+    .await;
 
     let auto_cache = payload
         .auto_cache
         .unwrap_or(state.settings.read().await.auto_download);
     let is_single = info.items.len() == 1;
-    let imported = import_entries_concurrent(&state, info.items, target_pl_id, auto_cache && is_single).await?;
+    let imported = import_entries_concurrent(
+        state,
+        info.items,
+        target_pl_id,
+        auto_cache && is_single,
+        job_id,
+    )
+    .await?;
 
-    let mut job_id = None;
+    let mut follow_job_id = None;
     if auto_cache && !is_single {
         let uncached: Vec<i64> = imported
             .iter()
@@ -1231,16 +1343,29 @@ async fn import_url(
             .map(|t| t.id)
             .collect();
         if !uncached.is_empty() {
-            job_id = Some(start_batch_cache_job(&state, uncached, info.title).await);
+            follow_job_id = Some(start_batch_cache_job(state, uncached, info.title).await);
         }
     }
 
-    Ok(Json(json!({
+    let imported_len = imported.len();
+    let follow_clone = follow_job_id.clone();
+    update_import_job(state, job_id, |j| {
+        j.completed = imported_len;
+        j.percent = 100;
+        j.current_track = None;
+        j.playlist_id = target_pl_id;
+        j.follow_up_job_id = follow_clone;
+        j.status_text = format!("Импортировано треков: {imported_len}");
+        j.done = true;
+    })
+    .await;
+
+    Ok(json!({
         "kind": info.kind,
         "playlist_id": target_pl_id,
         "tracks": imported,
-        "job_id": job_id
-    })))
+        "job_id": follow_job_id
+    }))
 }
 
 async fn import_text(
@@ -1249,11 +1374,64 @@ async fn import_text(
 ) -> Result<Json<Value>, AppError> {
     let parsed = parse_import_text(&payload.text);
     if parsed.is_empty() {
-        return Err(AppError::bad_request(
-            "Не найдено строк для импорта",
-        ));
+        return Err(AppError::bad_request("Не найдено строк для импорта"));
     }
 
+    if payload.async_job {
+        let jid = Uuid::new_v4().simple().to_string()[..10].to_string();
+        let total = parsed.len();
+        {
+            let mut jobs = state.jobs.lock().await;
+            jobs.insert(
+                jid.clone(),
+                BatchJob {
+                    job_id: jid.clone(),
+                    job_type: "import".to_string(),
+                    label: payload
+                        .new_playlist_name
+                        .clone()
+                        .unwrap_or_else(|| "Импорт списка".to_string()),
+                    total,
+                    completed: 0,
+                    failed: 0,
+                    percent: 10,
+                    status_text: format!("Импорт списка: 0 из {total}"),
+                    current_track: None,
+                    playlist_id: payload.playlist_id,
+                    follow_up_job_id: None,
+                    error: None,
+                    errors: Vec::new(),
+                    done: false,
+                },
+            );
+        }
+        let st = state.clone();
+        let job_id_bg = jid.clone();
+        tokio::spawn(async move {
+            if let Err(err) = run_import_text_core(&st, parsed, payload, Some(&job_id_bg)).await {
+                update_import_job(&st, Some(&job_id_bg), |j| {
+                    j.error = Some(err.message.clone());
+                    j.status_text = err.message.clone();
+                    j.current_track = None;
+                    j.percent = 100;
+                    j.done = true;
+                })
+                .await;
+            }
+        });
+        return Ok(Json(json!({ "job_id": jid, "async_job": true })));
+    }
+
+    let val = run_import_text_core(&state, parsed, payload, None).await?;
+    Ok(Json(val))
+}
+
+async fn run_import_text_core(
+    state: &Arc<AppState>,
+    parsed: Vec<(String, String, i64)>,
+    payload: ImportTextPayload,
+    job_id: Option<&str>,
+) -> Result<Value, AppError> {
     let entries: Vec<MediaEntry> = parsed
         .into_iter()
         .map(|(artist, title, duration_ms)| MediaEntry {
@@ -1285,7 +1463,7 @@ async fn import_text(
                     payload
                         .new_playlist_name
                         .unwrap_or_else(|| "Импорт списка".to_string()),
-                    "Импортировано списком".to_string(),
+                    String::new(),
                     "Импорт".to_string(),
                     None,
                 )
@@ -1294,13 +1472,30 @@ async fn import_text(
         }
     };
 
-    let imported = import_entries_concurrent(&state, entries, Some(pl_id), false).await?;
+    let total_len = entries.len();
+    update_import_job(state, job_id, |j| {
+        j.playlist_id = Some(pl_id);
+        j.total = total_len;
+        j.percent = 20;
+    })
+    .await;
 
-    Ok(Json(json!({
+    let imported = import_entries_concurrent(state, entries, Some(pl_id), false, job_id).await?;
+    let imported_len = imported.len();
+    update_import_job(state, job_id, |j| {
+        j.completed = imported_len;
+        j.percent = 100;
+        j.current_track = None;
+        j.status_text = format!("Импортировано треков: {imported_len}");
+        j.done = true;
+    })
+    .await;
+
+    Ok(json!({
         "kind": "playlist",
         "playlist_id": pl_id,
         "tracks": imported
-    })))
+    }))
 }
 
 async fn import_entries_concurrent(
@@ -1308,16 +1503,29 @@ async fn import_entries_concurrent(
     entries: Vec<MediaEntry>,
     playlist_id: Option<i64>,
     auto_cache: bool,
+    job_id: Option<&str>,
 ) -> Result<Vec<TrackDto>, AppError> {
+    let total = entries.len().max(1);
     let sem = Arc::new(Semaphore::new(8));
     let mut handles = Vec::with_capacity(entries.len());
     for (idx, item) in entries.into_iter().enumerate() {
         let st = state.clone();
         let sem2 = sem.clone();
+        let jid_owned = job_id.map(|s| s.to_string());
+        let label_preview = format!("{} — {}", item.artist, item.title);
         handles.push(tokio::spawn(async move {
             let _permit = sem2.acquire().await.ok();
-            // Create & resolve concurrently, attach to playlist afterward in exact order
             let tr = import_single_entry(&st, item, None, auto_cache).await?;
+            if let Some(jid) = jid_owned {
+                let mut jobs = st.jobs.lock().await;
+                if let Some(j) = jobs.get_mut(&jid) {
+                    j.completed += 1;
+                    j.current_track = Some(label_preview);
+                    let done_cnt = j.completed + j.failed;
+                    j.percent = (25 + ((done_cnt * 70) / total)).min(95) as u8;
+                    j.status_text = format!("Импорт треков: {done_cnt} из {total}");
+                }
+            }
             Ok::<(usize, TrackDto), AppError>((idx, tr))
         }));
     }

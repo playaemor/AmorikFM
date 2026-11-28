@@ -6,12 +6,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.schabi.newpipe.extractor.InfoItem
 import org.schabi.newpipe.extractor.MediaFormat
+import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.StreamingService
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -79,16 +82,31 @@ class AmorikMedia(
     fun classifyUrl(rawUrl: String): String {
         val u = rawUrl.trim().lowercase()
         if (!u.startsWith("http://") && !u.startsWith("https://")) return "unknown"
+        if ("open.spotify.com" in u) {
+            return if ("/playlist/" in u || "/album/" in u || "/artist/" in u) "spotify_playlist" else "spotify_track"
+        }
         if ("youtube.com" in u || "youtu.be" in u || "music.youtube.com" in u) {
-            return if ("list=" in u && "watch" !in u) "youtube_playlist" else "youtube"
+            val listVal = Regex("""[?&]list=([^&]+)""").find(u)?.groupValues?.get(1)
+            val isPl = "/playlist" in u || (listVal != null && ("/watch" !in u || listVal.startsWith("pl") || listVal.startsWith("ol")))
+            return if (isPl) "youtube_playlist" else "youtube"
         }
         if ("soundcloud.com" in u) {
             return if ("/sets/" in u) "soundcloud_playlist" else "soundcloud"
         }
-        if ("open.spotify.com" in u) {
-            return if ("/playlist/" in u || "/album/" in u) "spotify_playlist" else "spotify_track"
+        if ("bandcamp.com" in u) {
+            return if ("/album/" in u) "bandcamp_playlist" else "bandcamp"
         }
-        return "unknown"
+        return "generic_url"
+    }
+
+    private fun servicePlatformKey(svc: StreamingService): String {
+        val name = svc.serviceInfo.name.lowercase()
+        return when {
+            "soundcloud" in name -> "soundcloud"
+            "bandcamp" in name -> "bandcamp"
+            "youtube" in name -> "youtube"
+            else -> "web"
+        }
     }
 
     fun searchMedia(query: String, platform: String, page: Int, limit: Int): List<MediaItem> {
@@ -172,60 +190,151 @@ class AmorikMedia(
     }
 
     fun inspectUrl(rawUrl: String): JSONObject {
-        val kind = classifyUrl(rawUrl)
+        val clean = rawUrl.trim()
+        val kind = classifyUrl(clean)
         return when (kind) {
-            "spotify_playlist", "spotify_track" -> scrapeSpotifyUrl(rawUrl.trim(), kind == "spotify_playlist")
-            "youtube_playlist", "soundcloud_playlist" -> {
-                val svc = if (kind.startsWith("soundcloud")) ServiceList.SoundCloud else ServiceList.YouTube
-                val pl = svc.getPlaylistExtractor(rawUrl.trim())
-                pl.fetchPage()
-                val items = JSONArray()
-                val plat = if (kind.startsWith("soundcloud")) "soundcloud" else "youtube"
-                pl.initialPage.items.filterIsInstance<StreamInfoItem>().take(100).forEach {
-                    items.put(fromStreamInfoItem(it, plat).toJson())
+            "spotify_playlist", "spotify_track" -> scrapeSpotifyUrl(clean, kind == "spotify_playlist")
+            "youtube_playlist", "soundcloud_playlist", "bandcamp_playlist" -> {
+                val svc = when {
+                    kind.startsWith("soundcloud") -> ServiceList.SoundCloud
+                    kind.startsWith("bandcamp") -> ServiceList.Bandcamp
+                    else -> ServiceList.YouTube
                 }
-                JSONObject()
-                    .put("kind", "playlist")
-                    .put("platform", plat)
-                    .put("title", pl.name ?: "Плейлист")
-                    .put("author", runCatching { pl.uploaderName }.getOrNull() ?: "Импорт")
-                    .put("cover_url", runCatching { pl.thumbnails.maxByOrNull { it.width }?.url }.getOrNull() ?: JSONObject.NULL)
-                    .put("items", items)
+                extractPlaylistWithService(svc, clean)
             }
-            "youtube", "soundcloud" -> {
-                val svc = if (kind == "soundcloud") ServiceList.SoundCloud else ServiceList.YouTube
-                val ex = svc.getStreamExtractor(rawUrl.trim())
-                ex.fetchPage()
-                val thumb = ex.thumbnails.maxByOrNull { it.width }?.url
-                val (artist, title) = splitArtistTitle(ex.name ?: "Трек", ex.uploaderName ?: kind)
-                val entry = MediaItem(
-                    platform = kind,
-                    sourceId = ex.id ?: sha16(rawUrl),
-                    sourceUrl = ex.url ?: rawUrl.trim(),
-                    sourceTitle = ex.name ?: title,
-                    uploader = ex.uploaderName ?: artist,
-                    title = title,
-                    artist = artist,
-                    durationMs = (ex.length.coerceAtLeast(0L)) * 1000L,
-                    thumbnail = thumb
-                )
-                JSONObject()
-                    .put("kind", "track")
-                    .put("platform", kind)
-                    .put("title", title)
-                    .put("author", artist)
-                    .put("cover_url", thumb ?: JSONObject.NULL)
-                    .put("items", JSONArray().put(entry.toJson()))
+            "youtube", "soundcloud", "bandcamp" -> {
+                val svc = when (kind) {
+                    "soundcloud" -> ServiceList.SoundCloud
+                    "bandcamp" -> ServiceList.Bandcamp
+                    else -> ServiceList.YouTube
+                }
+                extractStreamWithService(svc, clean)
             }
-            else -> throw IllegalArgumentException("Неизвестная ссылка — поддерживаются YouTube, SoundCloud и Spotify")
+            "generic_url" -> inspectGenericUrl(clean)
+            else -> throw IllegalArgumentException("Укажите корректную ссылку (http:// или https://)")
         }
+    }
+
+    private fun extractPlaylistWithService(svc: StreamingService, clean: String): JSONObject {
+        val plat = servicePlatformKey(svc)
+        val pl = svc.getPlaylistExtractor(clean)
+        pl.fetchPage()
+        val items = JSONArray()
+        pl.initialPage.items.filterIsInstance<StreamInfoItem>().take(100).forEach {
+            items.put(fromStreamInfoItem(it, plat).toJson())
+        }
+        return JSONObject()
+            .put("kind", "playlist")
+            .put("platform", plat)
+            .put("title", pl.name ?: "Плейлист")
+            .put("author", runCatching { pl.uploaderName }.getOrNull() ?: "Импорт")
+            .put("cover_url", runCatching { pl.thumbnails.maxByOrNull { it.width }?.url }.getOrNull() ?: JSONObject.NULL)
+            .put("items", items)
+    }
+
+    private fun extractStreamWithService(svc: StreamingService, clean: String): JSONObject {
+        val plat = servicePlatformKey(svc)
+        val ex = svc.getStreamExtractor(clean)
+        ex.fetchPage()
+        val thumb = runCatching { ex.thumbnails.maxByOrNull { it.width }?.url }.getOrNull()
+        val (artist, title) = splitArtistTitle(ex.name ?: "Трек", ex.uploaderName ?: plat)
+        val entry = MediaItem(
+            platform = plat,
+            sourceId = ex.id ?: sha16(clean),
+            sourceUrl = ex.url ?: clean,
+            sourceTitle = ex.name ?: title,
+            uploader = ex.uploaderName ?: artist,
+            title = title,
+            artist = artist,
+            durationMs = (ex.length.coerceAtLeast(0L)) * 1000L,
+            thumbnail = thumb
+        )
+        return JSONObject()
+            .put("kind", "track")
+            .put("platform", plat)
+            .put("title", title)
+            .put("author", artist)
+            .put("cover_url", thumb ?: JSONObject.NULL)
+            .put("items", JSONArray().put(entry.toJson()))
+    }
+
+    private fun inspectGenericUrl(clean: String): JSONObject {
+        val npSvc = runCatching { NewPipe.getServiceByUrl(clean) }.getOrNull()
+        if (npSvc != null) {
+            val linkType = runCatching { npSvc.getLinkTypeByUrl(clean) }.getOrNull()
+            if (linkType == StreamingService.LinkType.PLAYLIST) {
+                return extractPlaylistWithService(npSvc, clean)
+            }
+            if (linkType == StreamingService.LinkType.STREAM) {
+                return extractStreamWithService(npSvc, clean)
+            }
+        }
+
+        val uri = runCatching { URI(clean) }.getOrNull()
+        val pathLow = (uri?.path ?: clean).lowercase()
+        val directExt = listOf(".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac").any { pathLow.endsWith(it) }
+        if (directExt) {
+            return buildDirectAudioInspect(clean, uri?.host ?: "Интернет", null, null)
+        }
+
+        val req = Request.Builder().url(clean).header("User-Agent", OkHttpDownloader.USER_AGENT).build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Страница недоступна (${resp.code})")
+            val ct = (resp.header("Content-Type") ?: "").lowercase()
+            if (ct.startsWith("audio/") || ct == "application/ogg") {
+                return buildDirectAudioInspect(clean, uri?.host ?: "Интернет", null, null)
+            }
+            val html = resp.body?.string() ?: ""
+            val ogAudio = Regex("""<meta[^>]+property=["']og:audio(?::url|:secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1)
+                ?: Regex("""<(?:audio|source)[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.get(1)
+            if (ogAudio.isNullOrBlank()) {
+                throw IllegalArgumentException("По этой ссылке не найден поддерживаемый аудиопоток или плейлист")
+            }
+            val resolvedAudio = runCatching { URI(clean).resolve(ogAudio.trim()).toString() }.getOrDefault(ogAudio.trim())
+            val ogTitle = Regex("""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1)
+                ?: Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                    .find(html)?.groupValues?.get(1)
+            val ogImg = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1)
+                ?.let { runCatching { URI(clean).resolve(it.trim()).toString() }.getOrNull() }
+            return buildDirectAudioInspect(resolvedAudio, uri?.host ?: "Интернет", ogTitle, ogImg)
+        }
+    }
+
+    private fun buildDirectAudioInspect(audioUrl: String, host: String, rawTitle: String?, coverUrl: String?): JSONObject {
+        val guessedName = rawTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: runCatching {
+                URI(audioUrl).path.substringAfterLast('/').substringBeforeLast('.').replace('_', ' ').replace('-', ' ').trim()
+            }.getOrDefault("").ifBlank { host }
+        val (artist, title) = splitArtistTitle(guessedName, host)
+        val entry = MediaItem(
+            platform = "web",
+            sourceId = sha16(audioUrl),
+            sourceUrl = audioUrl,
+            sourceTitle = guessedName,
+            uploader = host,
+            title = title,
+            artist = artist,
+            durationMs = 0L,
+            thumbnail = coverUrl
+        )
+        return JSONObject()
+            .put("kind", "track")
+            .put("platform", "web")
+            .put("title", title)
+            .put("author", artist)
+            .put("cover_url", coverUrl ?: JSONObject.NULL)
+            .put("items", JSONArray().put(entry.toJson()))
     }
 
     fun fetchSpotifyTrackThumb(trackId: String): String? {
         if (trackId.isBlank()) return null
         runCatching {
             val oe = "https://open.spotify.com/oembed?url=https://open.spotify.com/track/$trackId"
-            val req = Request.Builder().url(oe).header("User-Agent", OkHttpDownloader.USER_AGENT).build()
+            val req = Request.Builder().url(oe).header("User-Agent", "AmorikFM/2.1.1").build()
             http.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val raw = resp.body?.string() ?: ""
@@ -236,7 +345,7 @@ class AmorikMedia(
         }
         runCatching {
             val url = "https://open.spotify.com/embed/track/$trackId"
-            val req = Request.Builder().url(url).header("User-Agent", OkHttpDownloader.USER_AGENT).build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.1").build()
             val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
             val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
             val jsonRaw = nextRegex.find(html)?.groupValues?.get(1) ?: return@runCatching
@@ -255,9 +364,10 @@ class AmorikMedia(
         val embedUrl = url
             .replace("open.spotify.com/playlist/", "open.spotify.com/embed/playlist/")
             .replace("open.spotify.com/album/", "open.spotify.com/embed/album/")
+            .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", OkHttpDownloader.USER_AGENT).build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.1").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
@@ -340,6 +450,10 @@ class AmorikMedia(
                     spotifyId = spId
                 ).toJson()
             )
+        }
+
+        if (isPlaylist && items.length() == 0) {
+            throw IllegalStateException("Spotify не вернул список треков — проверьте доступность или вставьте список вручную")
         }
 
         return JSONObject()
@@ -447,7 +561,13 @@ class AmorikMedia(
         streamCache[key]?.let {
             if (it.expiresAtMs > System.currentTimeMillis() + 60_000L) return StreamTarget.Remote(it)
         }
-        val plat = if ("soundcloud.com" in url.lowercase()) "soundcloud" else "youtube"
+        val low = url.lowercase()
+        val plat = when {
+            "soundcloud.com" in low -> "soundcloud"
+            "bandcamp.com" in low -> "bandcamp"
+            "youtube.com" in low || "youtu.be" in low -> "youtube"
+            else -> "web"
+        }
         val info = extractBestAudioRemote(url, plat, dataSaver)
         streamCache[key] = info
         return StreamTarget.Remote(info)
@@ -519,7 +639,29 @@ class AmorikMedia(
     }
 
     private fun extractBestAudioRemote(sourceUrl: String, platform: String, dataSaver: Boolean): RemoteStreamInfo {
-        val svc = if (platform == "soundcloud" || "soundcloud.com" in sourceUrl) ServiceList.SoundCloud else ServiceList.YouTube
+        val pathLow = runCatching { URI(sourceUrl).path.lowercase() }.getOrDefault(sourceUrl.lowercase())
+        val directMime = when {
+            pathLow.endsWith(".mp3") -> "audio/mpeg"
+            pathLow.endsWith(".m4a") || pathLow.endsWith(".aac") -> "audio/mp4"
+            pathLow.endsWith(".ogg") || pathLow.endsWith(".opus") -> "audio/ogg"
+            pathLow.endsWith(".wav") -> "audio/wav"
+            pathLow.endsWith(".flac") -> "audio/flac"
+            platform == "web" -> "audio/mpeg"
+            else -> null
+        }
+        if (directMime != null) {
+            return RemoteStreamInfo(
+                url = sourceUrl,
+                mime = directMime,
+                headers = mapOf("User-Agent" to OkHttpDownloader.USER_AGENT),
+                expiresAtMs = System.currentTimeMillis() + 2 * 60 * 60_000L
+            )
+        }
+        val svc = runCatching { NewPipe.getServiceByUrl(sourceUrl) }.getOrNull() ?: when {
+            platform == "soundcloud" || "soundcloud.com" in sourceUrl -> ServiceList.SoundCloud
+            platform == "bandcamp" || "bandcamp.com" in sourceUrl -> ServiceList.Bandcamp
+            else -> ServiceList.YouTube
+        }
         val ex = svc.getStreamExtractor(sourceUrl)
         ex.fetchPage()
         val audioStreams: List<AudioStream> = ex.audioStreams ?: emptyList()

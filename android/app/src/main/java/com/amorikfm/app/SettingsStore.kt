@@ -76,7 +76,7 @@ class SettingsStore(context: Context) {
         val audioMb = ((dirBytes(audioDir) / (1024.0 * 1024.0)) * 10.0).toLong() / 10.0
         val videoMb = ((dirBytes(videoDir) / (1024.0 * 1024.0)) * 10.0).toLong() / 10.0
         return JSONObject()
-            .put("version", "2.1.0")
+            .put("version", "2.1.1")
             .put("auto_download", s.optBoolean("auto_download", false))
             .put("data_saver", s.optBoolean("data_saver", false))
             .put("video_bg_mode", s.optString("video_bg_mode", "auto"))

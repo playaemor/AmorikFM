@@ -1,9 +1,9 @@
 {
-  "version": "2.1.0",
-  "version_code": 2,
-  "tag": "v2.1.0",
+  "version": "2.1.1",
+  "version_code": 3,
+  "tag": "v2.1.1",
   "release_url": "https://github.com/playaemor/AmorikFM/releases/latest",
   "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/latest/download/AmorikFM_Setup.exe",
   "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/latest/download/AmorikFM.apk",
-  "notes": "Исправлены обложки при импорте из Spotify (с автопочинкой существующей базы при обновлении), поиск оставлен только на вкладке Главная, добавлен автоповтор при сбое воспроизведения и встроенное обновление с GitHub."
+  "notes": "Кнопка Play/Pause на плейлисте, перемещение индикатора активного трека, убрано (spotify_import), импорт по ссылкам с любых сайтов с прогресс-баром и сохранение состояния вкладок."
 }

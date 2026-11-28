@@ -296,3 +296,43 @@ async fn test_legacy_settings_compatibility_and_cover_repair_update() {
     assert_eq!(updated.title, "Track A");
     assert_eq!(updated.spotify_id.as_deref(), Some("sp_legacy_1"));
 }
+
+#[tokio::test]
+async fn test_generic_url_classification_and_legacy_description_cleanup() {
+    assert_eq!(classify_url("https://artist.bandcamp.com/album/demo"), "generic_url");
+    assert_eq!(classify_url("https://cdn.example.com/audio/song.mp3"), "generic_url");
+    assert_eq!(
+        classify_url("https://www.youtube.com/watch?v=abc&list=PLxyz123"),
+        "youtube_playlist"
+    );
+    assert_eq!(
+        classify_url("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"),
+        "spotify_playlist"
+    );
+    assert_eq!(classify_url("not-a-valid-url"), "unknown");
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().unwrap();
+
+    {
+        let st1 = AppState::init(paths.clone()).unwrap();
+        let pl = st1
+            .db
+            .create_playlist(
+                "My Spotify".into(),
+                "Импортировано (spotify_import)".into(),
+                "Author".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pl.description, "Импортировано (spotify_import)");
+    }
+
+    // Reinitializing AppState on existing DB must strip legacy parenthetical tag
+    let st2 = AppState::init(paths).unwrap();
+    let pls = st2.db.list_playlists().await.unwrap();
+    assert_eq!(pls.len(), 1);
+    assert_eq!(pls[0].description, "");
+}

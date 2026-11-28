@@ -43,6 +43,17 @@ const state = {
   queueDrawerOpen: false,
   batchJob: null,
   batchPollTimer: null,
+  importJob: null,
+  importPollTimer: null,
+  importForm: {
+    url: '',
+    playlistId: '',
+    newName: '',
+    text: '',
+    textPlaylistName: '',
+  },
+  viewScrolls: {},
+  filterQueries: {},
   downloadingIds: new Set(),
   feed: {
     category: 'for_you',
@@ -70,6 +81,8 @@ const state = {
     cursor: -1,
     currentTrack: null,
     playing: false,
+    sourceView: null,
+    sourcePlaylistId: null,
     shuffle: false,
     repeat: 'off', // 'off' | 'all' | 'one'
     volume: loadStoredVolume(),
@@ -127,15 +140,15 @@ function initEls() {
     'navLikedBtn', 'navAllBtn', 'uploadLocalBtn', 'createPlaylistBtn',
     'playlistSidebarList', 'globalFilterInput', 'clearGlobalSearchBtn',
     'perfModeBtn', 'settingsBtn', 'transferBtn', 'transferBtnLabel',
-    'quickAddMediaBtn', 'viewContent',
+    'quickAddMediaBtn', 'globalJobDock', 'viewContent',
     'queueDrawer', 'closeQueueBtn', 'clearQueueBtn', 'queueNowPlaying',
     'queueList', 'playerNowTap', 'playerCover', 'playerCoverFallback',
-    'playerTitle', 'playerArtist', 'playerSourceTag', 'playerLikeBtn',
+    'playerTitle', 'playerArtist', 'playerSourceTag', 'playerLikeBtn', 'playerAddPlBtn',
     'shuffleBtn', 'prevBtn', 'playPauseBtn', 'playIcon', 'pauseIcon',
     'playerSpinner', 'nextBtn', 'repeatBtn', 'repeatOneBadge',
     'currentTimeLabel', 'seekSlider', 'durationLabel', 'videoBgQuickBtn',
     'queueToggleBtn', 'muteBtn', 'volIconHigh', 'volIconMute', 'volumeSlider',
-    'mobilePlayerSheet', 'closeMobileSheetBtn', 'mobileSheetLikeBtn',
+    'mobilePlayerSheet', 'closeMobileSheetBtn', 'mobileSheetLikeBtn', 'mobileSheetAddPlBtn',
     'mobileSheetCover', 'mobileSheetTitle', 'mobileSheetArtist',
     'mobileSeekSlider', 'mobileCurTime', 'mobileDurTime', 'mShuffleBtn',
     'mPrevBtn', 'mPlayBtn', 'mNextBtn', 'mRepeatBtn', 'localAudioFileInput',
@@ -218,6 +231,11 @@ function sourceBadge(src) {
   if (s === 'youtube') return '<span class="badge badge-yt">YouTube</span>';
   if (s === 'soundcloud') return '<span class="badge badge-sc">SoundCloud</span>';
   if (s === 'spotify_seed' || s === 'spotify_import') return '<span class="badge badge-sp">Spotify</span>';
+  if (s === 'bandcamp') return '<span class="badge badge-bc">Bandcamp</span>';
+  if (s === 'vk' || s === 'tiktok' || s === 'vimeo' || s === 'mixcloud' || s === 'web') {
+    const lbl = s === 'web' ? 'Ссылка' : s.toUpperCase();
+    return `<span class="badge badge-web">${lbl}</span>`;
+  }
   return '<span class="badge badge-local">Файл</span>';
 }
 
@@ -226,6 +244,9 @@ function sourceLabel(src) {
   if (s === 'youtube') return 'YouTube';
   if (s === 'soundcloud') return 'SoundCloud';
   if (s === 'spotify_seed' || s === 'spotify_import') return 'Spotify';
+  if (s === 'bandcamp') return 'Bandcamp';
+  if (s === 'vk' || s === 'tiktok' || s === 'vimeo' || s === 'mixcloud') return s.toUpperCase();
+  if (s === 'web') return 'Ссылка';
   return 'Файл';
 }
 
@@ -583,6 +604,8 @@ function serializePlayerSnapshot() {
       order: state.player.order.slice(0, 200),
       cursor: state.player.cursor,
       playing: !!(a && !a.paused),
+      source_view: state.player.sourceView || null,
+      source_playlist_id: state.player.sourcePlaylistId ?? null,
       shuffle: !!state.player.shuffle,
       repeat: state.player.repeat || 'off',
       position_ms: Math.round(curSec * 1000),
@@ -636,6 +659,8 @@ function restorePlayerSnapshot() {
   state.player.repeat = saved.repeat || 'off';
   state.player.currentTrack = tr;
   state.player.playing = false;
+  state.player.sourceView = saved.source_view || null;
+  state.player.sourcePlaylistId = saved.source_playlist_id ?? null;
 
   els.shuffleBtn.classList.toggle('active', state.player.shuffle);
   if (els.mShuffleBtn) els.mShuffleBtn.classList.toggle('active', state.player.shuffle);
@@ -871,6 +896,42 @@ function setLoadingSpinner(on) {
   if (els.playerSpinner) els.playerSpinner.classList.toggle('hidden', !on);
 }
 
+function sanitizePlaylistDesc(desc) {
+  return String(desc || '')
+    .replace(/\s*\([^)]*(?:spotify_import|spotify_seed|youtube|soundcloud|import)[^)]*\)/gi, '')
+    .trim();
+}
+
+function bigPlaySvgHtml(isPause) {
+  return isPause
+    ? '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
+    : '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>';
+}
+
+function isActivePlaylistLoaded(plId, tracks) {
+  const cur = state.player.currentTrack;
+  if (!cur || !cur.id || cur.isExternal) return false;
+  const list = Array.isArray(tracks) ? tracks : (state.activePlaylist && state.activePlaylist.tracks) || state.tracksList;
+  const inList = Array.isArray(list) && list.some((t) => t.id === cur.id);
+  if (!inList) return false;
+  if (state.player.sourceView) {
+    return state.player.sourceView === 'playlist' && state.player.sourcePlaylistId === plId;
+  }
+  return true;
+}
+
+function isActiveCollectionLoaded(viewName, tracks) {
+  const cur = state.player.currentTrack;
+  if (!cur || !cur.id || cur.isExternal) return false;
+  const list = Array.isArray(tracks) ? tracks : state.tracksList;
+  const inList = Array.isArray(list) && list.some((t) => t.id === cur.id);
+  if (!inList) return false;
+  if (state.player.sourceView) {
+    return state.player.sourceView === viewName;
+  }
+  return true;
+}
+
 function updatePlayButtons() {
   const playing = state.player.playing;
   const cur = state.player.currentTrack;
@@ -881,9 +942,23 @@ function updatePlayButtons() {
       ? '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
       : '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>';
   }
+  const plBtn = $('plPlayBtn');
+  if (plBtn && state.activeView === 'playlist' && state.activePlaylist) {
+    const plActivePlaying = playing && isActivePlaylistLoaded(state.activePlaylist.id, state.activePlaylist.tracks);
+    plBtn.innerHTML = bigPlaySvgHtml(plActivePlaying);
+    plBtn.title = plActivePlaying ? 'Пауза' : 'Слушать плейлист';
+    plBtn.classList.toggle('is-playing', plActivePlaying);
+  }
+  const colBtn = $('colPlayBtn');
+  if (colBtn && (state.activeView === 'liked' || state.activeView === 'all')) {
+    const colActivePlaying = playing && isActiveCollectionLoaded(state.activeView, state.tracksList);
+    colBtn.innerHTML = bigPlaySvgHtml(colActivePlaying);
+    colBtn.title = colActivePlaying ? 'Пауза' : 'Воспроизвести';
+    colBtn.classList.toggle('is-playing', colActivePlaying);
+  }
   document.querySelectorAll('.track-row').forEach((row) => {
     const id = Number(row.dataset.trackId);
-    const isThis = cur && cur.id === id;
+    const isThis = Boolean(cur && !cur.isExternal && cur.id === id);
     row.classList.toggle('playing', isThis);
     const eq = row.querySelector('.eq-bars');
     if (eq) eq.classList.toggle('paused', !playing);
@@ -970,8 +1045,15 @@ function buildOrder(len, startIdx) {
   return order;
 }
 
-function setQueueAndPlay(tracks, startIdx = 0) {
+function setQueueAndPlay(tracks, startIdx = 0, sourceCtx = null) {
   if (!tracks || !tracks.length) return;
+  if (sourceCtx) {
+    state.player.sourceView = sourceCtx.view || null;
+    state.player.sourcePlaylistId = sourceCtx.playlistId ?? null;
+  } else {
+    state.player.sourceView = null;
+    state.player.sourcePlaylistId = null;
+  }
   state.player.queue = tracks.slice();
   const safeIdx = Math.max(0, Math.min(tracks.length - 1, startIdx));
   state.player.order = buildOrder(tracks.length, safeIdx);
@@ -1010,11 +1092,11 @@ function playCurrentCursor() {
   setupTrackVideoBackground(tr);
 }
 
-function playTrackFromList(trackId, list) {
+function playTrackFromList(trackId, list, sourceCtx = null) {
   const sourceList = list || state.tracksList || [];
   const idx = sourceList.findIndex((t) => t.id === trackId);
   if (idx >= 0) {
-    setQueueAndPlay(sourceList, idx);
+    setQueueAndPlay(sourceList, idx, sourceCtx);
   }
 }
 
@@ -1052,7 +1134,10 @@ function playPrev() {
 function togglePlayPause() {
   if (!state.player.currentTrack) {
     if (state.tracksList.length) {
-      setQueueAndPlay(state.tracksList, 0);
+      setQueueAndPlay(state.tracksList, 0, {
+        view: state.activeView,
+        playlistId: state.activeView === 'playlist' ? state.activePlaylistId : null,
+      });
     }
     return;
   }
@@ -1100,6 +1185,7 @@ function updateNowPlayingUI() {
     els.playerSourceTag.classList.add('hidden');
     els.playerLikeBtn.classList.add('hidden');
     els.playerLikeBtn.classList.remove('liked');
+    if (els.playerAddPlBtn) els.playerAddPlBtn.classList.add('hidden');
     updateVideoQuickButton();
     return;
   }
@@ -1110,6 +1196,7 @@ function updateNowPlayingUI() {
   els.playerSourceTag.classList.remove('hidden');
   els.playerLikeBtn.classList.remove('hidden');
   els.playerLikeBtn.classList.toggle('liked', !!tr.is_liked);
+  if (els.playerAddPlBtn) els.playerAddPlBtn.classList.remove('hidden');
   if (els.mobileSheetLikeBtn) els.mobileSheetLikeBtn.classList.toggle('liked', !!tr.is_liked);
 
   const cov = coverSrc(tr);
@@ -1173,7 +1260,12 @@ function renderQueueDrawer() {
         <div class="queue-item-title">${esc(cur.title)}</div>
         <div class="queue-item-artist">${esc(cur.artist)}</div>
       </div>
+      <button class="icon-btn" id="queueNowAddPlBtn" title="Добавить в плейлист">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      </button>
     `;
+    const nowBtn = $('queueNowAddPlBtn');
+    if (nowBtn) nowBtn.onclick = () => openAddToPlaylistModal(cur);
   } else {
     els.queueNowPlaying.innerHTML = '<div class="queue-item-artist">Сейчас ничего не играет</div>';
   }
@@ -1188,17 +1280,30 @@ function renderQueueDrawer() {
       const t = state.player.queue[qIdx];
       if (!t) return '';
       const cov = coverSrc(t);
+      const pos = state.player.cursor + 1 + offset;
       return `
-        <div class="queue-item" data-qpos="${state.player.cursor + 1 + offset}">
+        <div class="queue-item" data-qpos="${pos}">
           ${cov ? `<img src="${esc(cov)}" alt="" />` : '<div style="width:38px;height:38px;border-radius:5px;background:var(--bg-active)"></div>'}
           <div class="queue-item-text">
             <div class="queue-item-title">${esc(t.title)}</div>
             <div class="queue-item-artist">${esc(t.artist)}</div>
           </div>
+          <button class="icon-btn" data-qaddpl="${pos}" title="Добавить в плейлист">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </button>
         </div>
       `;
     })
     .join('');
+
+  els.queueList.querySelectorAll('[data-qaddpl]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const pos = Number(btn.dataset.qaddpl);
+      const t = state.player.queue[state.player.order[pos]];
+      if (t) openAddToPlaylistModal(t);
+    };
+  });
 
   els.queueList.querySelectorAll('.queue-item').forEach((item) => {
     item.onclick = () => {
@@ -1242,7 +1347,7 @@ function playExternalItem(items, idx) {
   const playable = items.filter((x) => !!x.source_url);
   const startIdx = Math.max(0, playable.findIndex((x) => x.source_url === clicked.source_url));
   const tracks = playable.map(extEntryToPlayerTrack);
-  setQueueAndPlay(tracks, startIdx);
+  setQueueAndPlay(tracks, startIdx, { view: 'external', playlistId: null });
 }
 
 // =========================================================================
@@ -1310,15 +1415,31 @@ function updateNavActive() {
 }
 
 async function switchView(view, playlistId = null) {
+  const prevKey = getViewStateKey(state.activeView, state.activePlaylistId);
+  if (els.viewContent) state.viewScrolls[prevKey] = els.viewContent.scrollTop || 0;
+  state.filterQueries[prevKey] = state.filterQuery || '';
+
   state.activeView = view;
   if (playlistId !== null) state.activePlaylistId = playlistId;
-  if (view !== 'playlist' && state.filterQuery) {
-    state.filterQuery = '';
-    if (els.globalFilterInput) els.globalFilterInput.value = '';
-    if (els.clearGlobalSearchBtn) els.clearGlobalSearchBtn.classList.add('hidden');
-  }
+  const nextKey = getViewStateKey(view, state.activePlaylistId);
+  state.filterQuery = state.filterQueries[nextKey] || '';
+  if (els.globalFilterInput) els.globalFilterInput.value = state.filterQuery;
+  if (els.clearGlobalSearchBtn) els.clearGlobalSearchBtn.classList.toggle('hidden', !state.filterQuery);
+  try {
+    localStorage.setItem('amorik_last_nav', JSON.stringify({ view, playlistId: state.activePlaylistId }));
+  } catch {}
   updateNavActive();
+  renderGlobalJobDock();
   await reloadCurrentView();
+  requestAnimationFrame(() => {
+    if (els.viewContent) {
+      els.viewContent.scrollTop = state.viewScrolls[nextKey] || 0;
+    }
+  });
+}
+
+function getViewStateKey(view = state.activeView, playlistId = state.activePlaylistId) {
+  return view === 'playlist' ? `playlist:${playlistId ?? 'default'}` : String(view || 'playlist');
 }
 
 async function reloadCurrentView() {
@@ -1460,6 +1581,8 @@ async function renderPlaylistView() {
 
   const cov = pl.cover_url || '';
   const allCached = pl.track_count > 0 && pl.cached_count >= pl.track_count;
+  const cleanDesc = sanitizePlaylistDesc(pl.description);
+  const plIsPlaying = state.player.playing && isActivePlaylistLoaded(pl.id, allTracks);
 
   els.viewContent.innerHTML = `
     <section class="hero-header">
@@ -1476,7 +1599,7 @@ async function renderPlaylistView() {
       <div class="hero-info">
         <div class="hero-type">Плейлист</div>
         <h1 class="hero-title">${esc(pl.name)}</h1>
-        ${pl.description ? `<p style="color:var(--text-secondary);font-size:14px;margin-bottom:10px">${esc(pl.description)}</p>` : ''}
+        ${cleanDesc ? `<p style="color:var(--text-secondary);font-size:14px;margin-bottom:10px">${esc(cleanDesc)}</p>` : ''}
         <div class="hero-meta">
           <strong>${esc(pl.author)}</strong>
           <span class="hero-dot">·</span>
@@ -1491,8 +1614,8 @@ async function renderPlaylistView() {
 
     <section class="action-bar">
       <div class="action-bar-left">
-        <button class="big-play-btn" id="plPlayBtn" title="Слушать плейлист">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+        <button class="big-play-btn ${plIsPlaying ? 'is-playing' : ''}" id="plPlayBtn" title="${plIsPlaying ? 'Пауза' : 'Слушать плейлист'}">
+          ${bigPlaySvgHtml(plIsPlaying)}
         </button>
         <button class="pill-secondary" id="plShuffleBtn">Перемешать</button>
         <button class="pill-secondary" id="plAddTrackBtn">Добавить трек</button>
@@ -1517,11 +1640,17 @@ async function renderPlaylistView() {
     state.coverTargetPlaylistId = pl.id;
     els.playlistCoverInput.click();
   };
-  $('plPlayBtn').onclick = () => setQueueAndPlay(filtered.length ? filtered : allTracks, 0);
+  $('plPlayBtn').onclick = () => {
+    if (isActivePlaylistLoaded(pl.id, allTracks)) {
+      togglePlayPause();
+    } else {
+      setQueueAndPlay(filtered.length ? filtered : allTracks, 0, { view: 'playlist', playlistId: pl.id });
+    }
+  };
   $('plShuffleBtn').onclick = () => {
     state.player.shuffle = true;
     els.shuffleBtn.classList.add('active');
-    setQueueAndPlay(filtered.length ? filtered : allTracks, Math.floor(Math.random() * Math.max(1, (filtered.length || allTracks.length))));
+    setQueueAndPlay(filtered.length ? filtered : allTracks, Math.floor(Math.random() * Math.max(1, (filtered.length || allTracks.length))), { view: 'playlist', playlistId: pl.id });
   };
   $('plAddTrackBtn').onclick = () => switchView('discover');
   $('plDownloadAllBtn').onclick = () => startPlaylistDownload(pl.id);
@@ -1532,6 +1661,7 @@ async function renderPlaylistView() {
   }
 
   bindTrackTableEvents(filtered, !q, pl.id);
+  updatePlayButtons();
 }
 
 async function renderCollectionView(likedOnly) {
@@ -1574,14 +1704,197 @@ async function renderCollectionView(likedOnly) {
     </section>
   `;
 
-  $('colPlayBtn').onclick = () => setQueueAndPlay(state.tracksList, 0);
+  $('colPlayBtn').onclick = () => {
+    if (isActiveCollectionLoaded(state.activeView, state.tracksList)) {
+      togglePlayPause();
+    } else {
+      setQueueAndPlay(state.tracksList, 0, { view: state.activeView, playlistId: null });
+    }
+  };
   $('colShuffleBtn').onclick = () => {
     state.player.shuffle = true;
     els.shuffleBtn.classList.add('active');
-    setQueueAndPlay(state.tracksList, 0);
+    setQueueAndPlay(state.tracksList, 0, { view: state.activeView, playlistId: null });
   };
 
   bindTrackTableEvents(state.tracksList, false, null);
+  updatePlayButtons();
+}
+
+function renderImportProgressHtml() {
+  const j = state.importJob;
+  if (!j) return '';
+  const pct = Math.max(0, Math.min(100, Number.isFinite(j.percent) ? j.percent : (j.total > 0 ? Math.round(((j.completed + j.failed) / j.total) * 100) : 10)));
+  const cls = j.error ? 'is-error' : (j.done ? 'is-done' : '');
+  const titleText = j.error ? 'Ошибка импорта' : (j.done ? 'Импорт завершён' : (j.label || 'Импорт по ссылке'));
+  const subParts = [j.status_text || ''];
+  if (j.current_track && !j.done) subParts.push(j.current_track);
+  const sub = subParts.filter(Boolean).join(' · ');
+  return `
+    <div class="import-progress-card ${cls}">
+      <div class="import-progress-top">
+        <span class="import-progress-title">${esc(titleText)}</span>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="import-progress-pct">${pct}%</span>
+          ${j.done && j.playlist_id && !j.error ? '<button class="pill-cta" id="openImportedPlBtn" style="padding:5px 12px;font-size:12px">Открыть</button>' : ''}
+          ${j.done ? '<button class="pill-secondary" id="dismissImportBtn" style="padding:5px 10px;font-size:12px">Скрыть</button>' : ''}
+        </div>
+      </div>
+      <div class="batch-bar-track"><div class="batch-bar-fill" style="width:${pct}%"></div></div>
+      ${sub ? `<div class="import-progress-sub">${esc(sub)}</div>` : ''}
+    </div>
+  `;
+}
+
+function bindImportProgressButtons(root = document) {
+  const openBtn = root.querySelector ? root.querySelector('#openImportedPlBtn') : $('openImportedPlBtn');
+  if (openBtn) {
+    openBtn.onclick = () => {
+      const plId = state.importJob && state.importJob.playlist_id;
+      state.importJob = null;
+      updateDiscoverImportUi();
+      renderGlobalJobDock();
+      if (plId) switchView('playlist', plId);
+    };
+  }
+  const dismissBtn = root.querySelector ? root.querySelector('#dismissImportBtn') : $('dismissImportBtn');
+  if (dismissBtn) {
+    dismissBtn.onclick = () => {
+      state.importJob = null;
+      updateDiscoverImportUi();
+      renderGlobalJobDock();
+    };
+  }
+}
+
+function updateDiscoverImportUi() {
+  const wrap = $('importProgressWrap');
+  if (wrap) {
+    wrap.innerHTML = renderImportProgressHtml();
+    bindImportProgressButtons(wrap);
+  }
+  const busy = !!(state.importJob && !state.importJob.done);
+  const urlBtn = $('importUrlBtn');
+  if (urlBtn) {
+    urlBtn.disabled = busy;
+    urlBtn.textContent = busy ? 'Импорт...' : 'Импортировать';
+  }
+  const textBtn = $('importTextBtn');
+  if (textBtn) {
+    textBtn.disabled = busy;
+  }
+}
+
+function renderGlobalJobDock() {
+  const dock = els.globalJobDock;
+  if (!dock) return;
+  const ij = state.importJob;
+  if (ij && state.activeView !== 'discover') {
+    const pct = Math.max(0, Math.min(100, Number.isFinite(ij.percent) ? ij.percent : 10));
+    const titleText = ij.error ? 'Ошибка импорта' : (ij.done ? 'Импорт завершён' : (ij.label || 'Импорт'));
+    dock.classList.remove('hidden');
+    dock.innerHTML = `
+      <div style="min-width:170px;flex-shrink:0">
+        <div style="font-size:13px;font-weight:700">${esc(titleText)} (${pct}%)</div>
+        <div style="font-size:12px;color:var(--text-secondary);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ij.status_text || ij.current_track || '')}</div>
+      </div>
+      <div class="batch-bar-track"><div class="batch-bar-fill" style="width:${pct}%"></div></div>
+      <div style="display:flex;gap:8px;flex-shrink:0">
+        ${ij.done && ij.playlist_id && !ij.error ? '<button class="pill-cta" id="dockOpenImportedBtn" style="padding:6px 12px;font-size:12px">Открыть</button>' : '<button class="pill-secondary" id="dockGoDiscoverBtn" style="padding:6px 12px;font-size:12px">Подробнее</button>'}
+        ${ij.done ? '<button class="pill-secondary" id="dockDismissBtn" style="padding:6px 10px;font-size:12px">×</button>' : ''}
+      </div>
+    `;
+    const oBtn = $('dockOpenImportedBtn');
+    if (oBtn) {
+      oBtn.onclick = () => {
+        const plId = ij.playlist_id;
+        state.importJob = null;
+        renderGlobalJobDock();
+        if (plId) switchView('playlist', plId);
+      };
+    }
+    const gBtn = $('dockGoDiscoverBtn');
+    if (gBtn) gBtn.onclick = () => switchView('discover');
+    const dBtn = $('dockDismissBtn');
+    if (dBtn) {
+      dBtn.onclick = () => {
+        state.importJob = null;
+        renderGlobalJobDock();
+      };
+    }
+    return;
+  }
+
+  const bj = state.batchJob;
+  if (bj && !bj.done && state.activeView !== 'playlist') {
+    const pct = bj.total > 0 ? Math.round(((bj.completed + bj.failed) / bj.total) * 100) : 100;
+    dock.classList.remove('hidden');
+    dock.innerHTML = `
+      <div style="min-width:170px;flex-shrink:0">
+        <div style="font-size:13px;font-weight:700">Скачивание: ${esc(bj.label)} (${pct}%)</div>
+        <div style="font-size:12px;color:var(--text-secondary)">${bj.completed} из ${bj.total}${bj.current_track ? ` · ${esc(bj.current_track)}` : ''}</div>
+      </div>
+      <div class="batch-bar-track"><div class="batch-bar-fill" style="width:${pct}%"></div></div>
+      <button class="pill-secondary" id="dockGoHomeBtn" style="padding:6px 12px;font-size:12px">К плейлисту</button>
+    `;
+    const hBtn = $('dockGoHomeBtn');
+    if (hBtn) hBtn.onclick = () => switchView('playlist', state.activePlaylistId);
+    return;
+  }
+
+  dock.classList.add('hidden');
+  dock.innerHTML = '';
+}
+
+function pollImportJob(jobId) {
+  if (state.importPollTimer) clearInterval(state.importPollTimer);
+  const tick = async () => {
+    try {
+      const job = await api(`/api/jobs/${jobId}`);
+      state.importJob = job;
+      updateDiscoverImportUi();
+      renderGlobalJobDock();
+      if (job.done) {
+        clearInterval(state.importPollTimer);
+        state.importPollTimer = null;
+        if (job.error) {
+          toast(job.error, 'err');
+          updateDiscoverImportUi();
+          renderGlobalJobDock();
+          return;
+        }
+        state.importForm.url = '';
+        state.importForm.newName = '';
+        state.importForm.text = '';
+        state.importForm.textPlaylistName = '';
+        if ($('importUrlInput')) $('importUrlInput').value = '';
+        if ($('importNewNameInput')) $('importNewNameInput').value = '';
+        if ($('importTextArea')) $('importTextArea').value = '';
+        if ($('importTextPlaylistName')) $('importTextPlaylistName').value = '';
+        await loadPlaylists();
+        if (job.follow_up_job_id) {
+          pollBatchJob(job.follow_up_job_id);
+        }
+        const count = job.completed || job.total || 0;
+        toast(`Импортировано треков: ${count}`, 'ok');
+        if (state.activeView === 'discover' && job.playlist_id) {
+          const targetPlId = job.playlist_id;
+          state.importJob = null;
+          renderGlobalJobDock();
+          await switchView('playlist', targetPlId);
+        } else if (state.activeView === 'playlists') {
+          await renderPlaylistsCatalogView();
+        } else if (state.activeView === 'playlist' && job.playlist_id && state.activePlaylistId === job.playlist_id) {
+          await renderPlaylistView();
+        }
+      }
+    } catch {
+      clearInterval(state.importPollTimer);
+      state.importPollTimer = null;
+    }
+  };
+  tick();
+  state.importPollTimer = setInterval(tick, 450);
 }
 
 function renderBatchBannerHtml() {
@@ -1620,6 +1933,7 @@ function pollBatchJob(jobId) {
     try {
       const job = await api(`/api/jobs/${jobId}`);
       state.batchJob = job;
+      renderGlobalJobDock();
       if (state.activeView === 'playlist') {
         const banner = document.querySelector('.batch-progress-banner');
         if (banner) {
@@ -1650,7 +1964,7 @@ function renderTrackTableHtml(tracks, draggable) {
   const rows = tracks
     .map((t, idx) => {
       const cov = coverSrc(t);
-      const isPlaying = state.player.currentTrack && state.player.currentTrack.id === t.id;
+      const isPlaying = Boolean(state.player.currentTrack && !state.player.currentTrack.isExternal && state.player.currentTrack.id === t.id);
       const eqPaused = !state.player.playing;
       const isDl = state.downloadingIds.has(t.id);
       const dlClass = t.is_cached ? 'cached' : '';
@@ -1664,10 +1978,8 @@ function renderTrackTableHtml(tracks, draggable) {
       return `
         <div class="track-row ${isPlaying ? 'playing' : ''}" data-track-id="${t.id}" ${draggable ? 'draggable="true"' : ''}>
           <div class="track-num-col">
-            ${isPlaying
-              ? `<div class="eq-bars ${eqPaused ? 'paused' : ''}"><span></span><span></span><span></span><span></span></div>`
-              : `<span class="track-num-text">${idx + 1}</span>`
-            }
+            <div class="eq-bars ${eqPaused ? 'paused' : ''}"><span></span><span></span><span></span><span></span></div>
+            <span class="track-num-text">${idx + 1}</span>
             <button class="track-row-play-btn" title="Воспроизвести">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
             </button>
@@ -1685,6 +1997,9 @@ function renderTrackTableHtml(tracks, draggable) {
           <div class="track-source-col">${sourceBadge(t.source_type)}</div>
           <div class="track-actions-col">
             <button class="icon-btn dl-btn ${dlClass}" data-dl-id="${t.id}" title="${dlTitle}">${dlSvg}</button>
+            <button class="icon-btn" data-addpl-id="${t.id}" title="Добавить в плейлист">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
             <button class="icon-btn like-btn ${t.is_liked ? 'liked' : ''}" data-like-id="${t.id}" title="Любимое">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="${t.is_liked ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
             </button>
@@ -1711,14 +2026,27 @@ function renderTrackTableHtml(tracks, draggable) {
 }
 
 function bindTrackTableEvents(tracks, draggable, playlistId) {
+  const playCtx = {
+    view: playlistId ? 'playlist' : state.activeView,
+    playlistId: playlistId || null,
+  };
   document.querySelectorAll('.track-row').forEach((row) => {
     const id = Number(row.dataset.trackId);
-    row.ondblclick = () => playTrackFromList(id, tracks);
+    row.ondblclick = () => playTrackFromList(id, tracks, playCtx);
     const playBtn = row.querySelector('.track-row-play-btn');
-    if (playBtn) playBtn.onclick = (e) => { e.stopPropagation(); playTrackFromList(id, tracks); };
+    if (playBtn) playBtn.onclick = (e) => { e.stopPropagation(); playTrackFromList(id, tracks, playCtx); };
 
     const dlBtn = row.querySelector('[data-dl-id]');
     if (dlBtn) dlBtn.onclick = (e) => { e.stopPropagation(); downloadSingleTrack(id, dlBtn); };
+
+    const addPlBtn = row.querySelector('[data-addpl-id]');
+    if (addPlBtn) {
+      addPlBtn.onclick = (e) => {
+        e.stopPropagation();
+        const tr = tracks.find((x) => x.id === id);
+        if (tr) openAddToPlaylistModal(tr);
+      };
+    }
 
     const likeBtn = row.querySelector('[data-like-id]');
     if (likeBtn) likeBtn.onclick = (e) => { e.stopPropagation(); toggleTrackLike(id); };
@@ -1911,8 +2239,8 @@ function renderFeedGrid() {
           <div class="feed-card-title" title="${esc(item.title)}">${esc(item.title)}</div>
           <div class="feed-card-sub">${esc(item.artist)} · ${fmtMs(item.duration_ms)}</div>
           <div class="feed-card-footer">
-            <button class="${added ? 'pill-secondary active-accent' : 'pill-cta'}" style="width:100%;justify-content:center" data-fadd="${esc(k)}" ${added ? 'disabled' : ''}>
-              ${added ? 'Добавлено' : 'В плейлист'}
+            <button class="${added ? 'pill-secondary active-accent' : 'pill-cta'}" style="width:100%;justify-content:center" data-fadd="${esc(k)}" title="Выбрать плейлист">
+              ${added ? '✓ В плейлист ещё' : 'В плейлист'}
             </button>
           </div>
         </div>
@@ -1926,59 +2254,153 @@ function renderFeedGrid() {
   grid.querySelectorAll('[data-fadd]').forEach((btn) => {
     btn.onclick = () => {
       const item = state.feed.items.find((x) => entryKey(x) === btn.dataset.fadd);
-      if (item) addExternalEntryToTargetPlaylist(item, state.feed.addedKeys, state.feed.addingKeys, renderFeedGrid);
+      if (item) {
+        openAddToPlaylistModal(item, {
+          onAdded: () => {
+            state.feed.addedKeys.add(entryKey(item));
+            renderFeedGrid();
+          },
+        });
+      }
     };
   });
   updatePlayButtons();
 }
 
-async function addExternalEntryToTargetPlaylist(entry, addedSet, addingSet, rerender) {
-  const k = entryKey(entry);
-  if (addedSet.has(k) || addingSet.has(k)) return;
-  addingSet.add(k);
-  const plId = state.activePlaylistId || (state.playlists[0] && state.playlists[0].id);
-  if (!plId) {
-    toast('Сначала создайте плейлист', 'err');
-    addingSet.delete(k);
-    return;
-  }
-  try {
-    await api(`/api/playlists/${plId}/tracks`, {
-      method: 'POST',
-      body: {
-        platform: entry.platform,
-        source_url: entry.source_url,
-        source_id: entry.source_id,
-        source_title: entry.source_title,
-        title: entry.title,
-        artist: entry.artist,
-        duration_ms: entry.duration_ms,
-        thumbnail: entry.thumbnail,
-        spotify_id: entry.spotify_id,
+async function addTrackPayloadToPlaylist(plId, plName, itemOrTrack) {
+  const isLibTrack = Boolean(itemOrTrack && itemOrTrack.id && !itemOrTrack.isExternal);
+  const body = isLibTrack
+    ? { track_id: itemOrTrack.id }
+    : {
+        platform: itemOrTrack.platform || itemOrTrack.source_type || 'youtube',
+        source_url: itemOrTrack.source_url,
+        source_id: itemOrTrack.source_id,
+        source_title: itemOrTrack.source_title,
+        title: itemOrTrack.title,
+        artist: itemOrTrack.artist,
+        duration_ms: itemOrTrack.duration_ms || 0,
+        thumbnail: itemOrTrack.thumbnail || itemOrTrack.cover_remote_url || null,
+        spotify_id: itemOrTrack.spotify_id || null,
         auto_cache: state.prefs.autoDownload,
-      },
-    });
-    addedSet.add(k);
-    addingSet.delete(k);
-    await loadPlaylists();
-    rerender();
-    toast(`Добавлено: ${entry.title}`, 'ok');
-  } catch (err) {
-    addingSet.delete(k);
-    toast(err.message, 'err');
+      };
+  await api(`/api/playlists/${plId}/tracks`, { method: 'POST', body });
+  await loadPlaylists();
+  if (state.activeView === 'playlist' && state.activePlaylistId === plId) {
+    await renderPlaylistView();
+  } else if (state.activeView === 'playlists') {
+    await renderPlaylistsCatalogView();
   }
+  toast(`Добавлено в «${plName}»`, 'ok');
+}
+
+async function openAddToPlaylistModal(itemOrTrack, opts = {}) {
+  if (!itemOrTrack) return;
+  if (!state.playlists.length) {
+    await loadPlaylists().catch(() => {});
+  }
+  let filterText = '';
+  const drawPicker = () => {
+    const q = filterText.trim().toLowerCase();
+    const list = q
+      ? state.playlists.filter((p) => `${p.name} ${p.author || ''}`.toLowerCase().includes(q))
+      : state.playlists;
+
+    const listHtml = list.length
+      ? list
+          .map((p) => `
+            <button class="picker-pl-row" data-pick-pl="${p.id}">
+              ${p.cover_url ? `<img class="picker-pl-thumb" src="${esc(p.cover_url)}" alt="" />` : '<div class="picker-pl-thumb"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>'}
+              <div class="picker-pl-meta">
+                <div class="picker-pl-name">${esc(p.name)}</div>
+                <div class="picker-pl-count">${pluralTracks(p.track_count || 0)}</div>
+              </div>
+              <span style="font-size:13px;font-weight:600;color:var(--accent)">+ Добавить</span>
+            </button>
+          `)
+          .join('')
+      : '<div style="padding:14px;text-align:center;color:var(--text-secondary);font-size:13px">Нет подходящих плейлистов</div>';
+
+    showModal(`
+      <div class="modal-title">Добавить в плейлист</div>
+      <div class="modal-sub" style="margin-bottom:10px">${esc(itemOrTrack.artist || 'Исполнитель')} — ${esc(itemOrTrack.title || 'Трек')}</div>
+      <div class="input-row" style="margin-bottom:8px">
+        <input class="text-input grow" id="pickerNewPlName" placeholder="Создать новый плейлист и добавить..." />
+        <button class="pill-cta" id="pickerCreateAndAddBtn" style="white-space:nowrap">+ Создать</button>
+      </div>
+      ${state.playlists.length > 4 ? `<input class="text-input" id="pickerFilterInput" value="${esc(filterText)}" placeholder="Поиск плейлиста..." style="width:100%" />` : ''}
+      <div class="picker-pl-list" id="pickerPlList">${listHtml}</div>
+      <div class="modal-actions" style="margin-top:12px">
+        <button class="pill-secondary" id="pickerCloseBtn">Закрыть</button>
+      </div>
+    `);
+
+    const fInp = $('pickerFilterInput');
+    if (fInp) {
+      fInp.oninput = () => {
+        filterText = fInp.value;
+        drawPicker();
+        const nextInp = $('pickerFilterInput');
+        if (nextInp) {
+          nextInp.focus();
+          nextInp.setSelectionRange(filterText.length, filterText.length);
+        }
+      };
+    }
+
+    $('pickerCloseBtn').onclick = closeModal;
+
+    $('pickerCreateAndAddBtn').onclick = async () => {
+      const name = ($('pickerNewPlName') && $('pickerNewPlName').value.trim()) || '';
+      if (!name) return toast('Введите название нового плейлиста', 'err');
+      const btn = $('pickerCreateAndAddBtn');
+      btn.disabled = true;
+      try {
+        const created = await api('/api/playlists', {
+          method: 'POST',
+          body: { name, description: '', author: 'Вы' },
+        });
+        await addTrackPayloadToPlaylist(created.id, created.name, itemOrTrack);
+        closeModal();
+        if (typeof opts.onAdded === 'function') opts.onAdded(created.id);
+      } catch (err) {
+        btn.disabled = false;
+        toast(err.message || 'Ошибка создания плейлиста', 'err');
+      }
+    };
+
+    els.modalDialog.querySelectorAll('[data-pick-pl]').forEach((btn) => {
+      btn.onclick = async () => {
+        const plId = Number(btn.dataset.pickPl);
+        const pl = state.playlists.find((x) => x.id === plId);
+        if (!pl) return;
+        btn.disabled = true;
+        try {
+          await addTrackPayloadToPlaylist(plId, pl.name, itemOrTrack);
+          closeModal();
+          if (typeof opts.onAdded === 'function') opts.onAdded(plId);
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message || 'Не удалось добавить трек', 'err');
+        }
+      };
+    });
+  };
+  drawPicker();
 }
 
 function renderDiscoverView() {
+  const selectedPl = state.importForm.playlistId !== ''
+    ? String(state.importForm.playlistId)
+    : '';
   const plOptions = state.playlists
-    .map((p) => `<option value="${p.id}" ${p.id === state.activePlaylistId ? 'selected' : ''}>${esc(p.name)}</option>`)
+    .map((p) => `<option value="${p.id}" ${String(p.id) === selectedPl ? 'selected' : ''}>${esc(p.name)}</option>`)
     .join('');
 
   els.viewContent.innerHTML = `
     <div class="discover-page">
       <div class="discover-hero">
         <h1>Поиск и добавление музыки</h1>
-        <p>Ищите треки на YouTube и SoundCloud или вставляйте готовые ссылки и плейлисты из Spotify.</p>
+        <p>Ищите треки на YouTube и SoundCloud или импортируйте музыку по любой ссылке — Spotify, YouTube, SoundCloud, Bandcamp и других сайтов.</p>
       </div>
 
       <div class="glass-card">
@@ -1998,26 +2420,27 @@ function renderDiscoverView() {
 
       <div class="glass-card">
         <div class="card-title-row">
-          <h2>Импорт по ссылке YouTube, SoundCloud или Spotify</h2>
+          <h2>Импорт по ссылке с любого сайта</h2>
         </div>
         <div class="input-row" style="margin-bottom:10px">
-          <input class="text-input grow" id="importUrlInput" placeholder="https://open.spotify.com/playlist/... или ссылка YouTube / SoundCloud" />
+          <input class="text-input grow" id="importUrlInput" value="${esc(state.importForm.url)}" placeholder="Ссылка из Spotify, YouTube, SoundCloud, Bandcamp или аудиоссылка..." />
           <select class="select-input" id="importUrlPlaylistSelect">
-            <option value="">Новый плейлист по ссылке</option>
+            <option value="" ${selectedPl === '' ? 'selected' : ''}>Новый плейлист по ссылке</option>
             ${plOptions}
           </select>
           <button class="pill-cta" id="importUrlBtn">Импортировать</button>
         </div>
-        <input class="text-input" id="importNewNameInput" placeholder="Название нового плейлиста при импорте" style="width:100%" />
+        <input class="text-input" id="importNewNameInput" value="${esc(state.importForm.newName)}" placeholder="Название нового плейлиста при импорте (необязательно)" style="width:100%" />
+        <div id="importProgressWrap">${renderImportProgressHtml()}</div>
       </div>
 
       <div class="glass-card">
         <div class="card-title-row">
           <h2>Импорт списка треков или CSV</h2>
         </div>
-        <textarea class="textarea-input" id="importTextArea" placeholder="Вставьте строки формата «Исполнитель — Название» или экспорт CSV из Spotify"></textarea>
+        <textarea class="textarea-input" id="importTextArea" placeholder="Вставьте строки формата «Исполнитель — Название» или экспорт CSV">${esc(state.importForm.text)}</textarea>
         <div class="input-row" style="margin-top:10px;justify-content:flex-end">
-          <input class="text-input" id="importTextPlaylistName" placeholder="Название нового плейлиста" />
+          <input class="text-input" id="importTextPlaylistName" value="${esc(state.importForm.textPlaylistName)}" placeholder="Название нового плейлиста" />
           <button class="pill-cta" id="importTextBtn">Импортировать список</button>
         </div>
       </div>
@@ -2031,8 +2454,18 @@ function renderDiscoverView() {
     };
   });
 
+  $('discSearchInput').oninput = (e) => { state.search.query = e.target.value; };
   $('discSearchBtn').onclick = () => runMediaSearch(true);
   $('discSearchInput').onkeydown = (e) => { if (e.key === 'Enter') runMediaSearch(true); };
+
+  $('importUrlInput').oninput = (e) => { state.importForm.url = e.target.value; };
+  $('importUrlPlaylistSelect').onchange = (e) => { state.importForm.playlistId = e.target.value; };
+  $('importNewNameInput').oninput = (e) => { state.importForm.newName = e.target.value; };
+  $('importTextArea').oninput = (e) => { state.importForm.text = e.target.value; };
+  $('importTextPlaylistName').oninput = (e) => { state.importForm.textPlaylistName = e.target.value; };
+
+  bindImportProgressButtons();
+  updateDiscoverImportUi();
 
   $('importUrlBtn').onclick = async () => {
     const url = $('importUrlInput').value.trim();
@@ -2040,7 +2473,19 @@ function renderDiscoverView() {
     const plSel = $('importUrlPlaylistSelect').value;
     const newName = $('importNewNameInput').value.trim();
     try {
-      toast('Чтение и импорт ссылки...', 'ok');
+      state.importJob = {
+        job_id: 'pending',
+        job_type: 'import',
+        label: 'Импорт по ссылке',
+        percent: 4,
+        total: 0,
+        completed: 0,
+        failed: 0,
+        status_text: 'Запуск импорта...',
+        done: false,
+      };
+      updateDiscoverImportUi();
+      renderGlobalJobDock();
       const res = await api('/api/media/import-url', {
         method: 'POST',
         body: {
@@ -2048,13 +2493,31 @@ function renderDiscoverView() {
           playlist_id: plSel ? Number(plSel) : null,
           new_playlist_name: newName || null,
           auto_cache: state.prefs.autoDownload,
+          async_job: true,
         },
       });
-      await loadPlaylists();
-      toast(`Импортировано треков: ${(res.tracks || []).length}`, 'ok');
-      if (res.job_id) pollBatchJob(res.job_id);
-      if (res.playlist_id) await switchView('playlist', res.playlist_id);
+      if (res.job_id) {
+        pollImportJob(res.job_id);
+      } else {
+        await loadPlaylists();
+        state.importJob = null;
+        updateDiscoverImportUi();
+        renderGlobalJobDock();
+        toast(`Импортировано треков: ${(res.tracks || []).length}`, 'ok');
+        if (res.playlist_id) await switchView('playlist', res.playlist_id);
+      }
     } catch (err) {
+      state.importJob = {
+        job_id: 'err',
+        job_type: 'import',
+        label: 'Импорт по ссылке',
+        percent: 100,
+        status_text: err.message || 'Ошибка импорта',
+        error: err.message || 'Ошибка импорта',
+        done: true,
+      };
+      updateDiscoverImportUi();
+      renderGlobalJobDock();
       toast(err.message, 'err');
     }
   };
@@ -2064,14 +2527,49 @@ function renderDiscoverView() {
     if (!text) return toast('Вставьте список треков', 'err');
     const newName = $('importTextPlaylistName').value.trim();
     try {
+      state.importJob = {
+        job_id: 'pending',
+        job_type: 'import',
+        label: newName || 'Импорт списка',
+        percent: 8,
+        total: 0,
+        completed: 0,
+        failed: 0,
+        status_text: 'Импорт списка...',
+        done: false,
+      };
+      updateDiscoverImportUi();
+      renderGlobalJobDock();
       const res = await api('/api/media/import-text', {
         method: 'POST',
-        body: { text, new_playlist_name: newName || 'Импорт списка' },
+        body: {
+          text,
+          new_playlist_name: newName || 'Импорт списка',
+          async_job: true,
+        },
       });
-      await loadPlaylists();
-      toast(`Импортировано треков: ${(res.tracks || []).length}`, 'ok');
-      if (res.playlist_id) await switchView('playlist', res.playlist_id);
+      if (res.job_id) {
+        pollImportJob(res.job_id);
+      } else {
+        await loadPlaylists();
+        state.importJob = null;
+        updateDiscoverImportUi();
+        renderGlobalJobDock();
+        toast(`Импортировано треков: ${(res.tracks || []).length}`, 'ok');
+        if (res.playlist_id) await switchView('playlist', res.playlist_id);
+      }
     } catch (err) {
+      state.importJob = {
+        job_id: 'err',
+        job_type: 'import',
+        label: 'Импорт списка',
+        percent: 100,
+        status_text: err.message || 'Ошибка импорта',
+        error: err.message || 'Ошибка импорта',
+        done: true,
+      };
+      updateDiscoverImportUi();
+      renderGlobalJobDock();
       toast(err.message, 'err');
     }
   };
@@ -2151,8 +2649,8 @@ function renderSearchResults() {
             <button class="icon-btn" data-ext-play="${esc(item.source_url || '')}" data-sidx="${idx}" title="Воспроизвести">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
             </button>
-            <button class="${added ? 'pill-secondary active-accent' : 'pill-cta'}" data-sadd="${esc(k)}" ${added ? 'disabled' : ''}>
-              ${added ? 'Добавлено' : 'Добавить'}
+            <button class="${added ? 'pill-secondary active-accent' : 'pill-cta'}" data-sadd="${esc(k)}" title="Выбрать плейлист">
+              ${added ? '✓ В плейлист ещё' : 'Добавить'}
             </button>
           </div>
         </div>
@@ -2166,7 +2664,14 @@ function renderSearchResults() {
   box.querySelectorAll('[data-sadd]').forEach((btn) => {
     btn.onclick = () => {
       const item = state.search.items.find((x) => entryKey(x) === btn.dataset.sadd);
-      if (item) addExternalEntryToTargetPlaylist(item, state.search.addedKeys, state.search.addingKeys, renderSearchResults);
+      if (item) {
+        openAddToPlaylistModal(item, {
+          onAdded: () => {
+            state.search.addedKeys.add(entryKey(item));
+            renderSearchResults();
+          },
+        });
+      }
     };
   });
   updatePlayButtons();
@@ -2267,6 +2772,7 @@ function openPlaylistContextMenu(pl, x, y) {
 function openTrackContextMenu(track, x, y, playlistId) {
   state.contextTrack = { track, playlistId };
   const items = [
+    { id: 'addToPl', label: 'Добавить в плейлист...' },
     { id: 'playNext', label: 'Воспроизвести следующим' },
     { id: 'addQueue', label: 'Добавить в очередь' },
     { id: 'download', label: track.is_cached ? 'Обновить аудиокэш' : 'Скачать трек офлайн' },
@@ -2297,7 +2803,8 @@ function openTrackContextMenu(track, x, y, playlistId) {
     btn.onclick = async () => {
       const act = btn.dataset.ctxAct;
       closeContextMenu();
-      if (act === 'playNext') addToQueue(track, true);
+      if (act === 'addToPl') openAddToPlaylistModal(track);
+      else if (act === 'playNext') addToQueue(track, true);
       else if (act === 'addQueue') addToQueue(track, false);
       else if (act === 'download') await downloadSingleTrack(track.id, null);
       else if (act === 'dlVideo') {
@@ -2386,7 +2893,7 @@ function openEditPlaylistModal(pl) {
     </div>
     <div class="modal-field">
       <label>Описание</label>
-      <input class="text-input" id="mPlEditDesc" value="${esc(pl.description)}" />
+      <input class="text-input" id="mPlEditDesc" value="${esc(sanitizePlaylistDesc(pl.description))}" />
     </div>
     <div class="modal-actions">
       <button class="pill-secondary" id="mCancelBtn">Отмена</button>
@@ -2644,7 +3151,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row">
           <div>
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.0')})</div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.1')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
@@ -2778,7 +3285,7 @@ async function openSettingsModal(initialTab = 'appearance') {
             instBtn.classList.remove('hidden');
             instBtn.textContent = `Обновить до v${info.latest_version}`;
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.0'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.1'}`;
             instBtn.classList.add('hidden');
           }
         } catch (err) {
@@ -2904,8 +3411,9 @@ async function likeCurrentTrack() {
 
 function bindEvents() {
   els.navHomeBtn.onclick = () => {
+    const hasActive = state.activePlaylistId && state.playlists.some((p) => p.id === state.activePlaylistId);
     const pinned = state.playlists.find((p) => p.is_pinned) || state.playlists[0];
-    switchView('playlist', pinned ? pinned.id : state.activePlaylistId);
+    switchView('playlist', hasActive ? state.activePlaylistId : (pinned ? pinned.id : null));
   };
   els.navFeedBtn.onclick = () => switchView('feed');
   els.navDiscoverBtn.onclick = () => switchView('discover');
@@ -3039,6 +3547,11 @@ function bindEvents() {
   els.shuffleBtn.onclick = toggleShuffle;
   els.repeatBtn.onclick = toggleRepeat;
   els.playerLikeBtn.onclick = likeCurrentTrack;
+  if (els.playerAddPlBtn) {
+    els.playerAddPlBtn.onclick = () => {
+      if (state.player.currentTrack) openAddToPlaylistModal(state.player.currentTrack);
+    };
+  }
 
   if (els.videoBgQuickBtn) {
     els.videoBgQuickBtn.onclick = async () => {
@@ -3137,6 +3650,11 @@ function bindEvents() {
   };
   els.closeMobileSheetBtn.onclick = () => els.mobilePlayerSheet.classList.add('hidden');
   els.mobileSheetLikeBtn.onclick = likeCurrentTrack;
+  if (els.mobileSheetAddPlBtn) {
+    els.mobileSheetAddPlBtn.onclick = () => {
+      if (state.player.currentTrack) openAddToPlaylistModal(state.player.currentTrack);
+    };
+  }
   els.mPlayBtn.onclick = togglePlayPause;
   els.mNextBtn.onclick = () => playNext(true);
   els.mPrevBtn.onclick = playPrev;
@@ -3184,7 +3702,19 @@ async function boot() {
     if (settings) applySettingsPayload(settings);
     await loadPlaylists();
     restorePlayerSnapshot();
-    await switchView('playlist', state.activePlaylistId);
+    let initialView = 'playlist';
+    let initialPlId = state.activePlaylistId;
+    try {
+      const lastNav = JSON.parse(localStorage.getItem('amorik_last_nav') || 'null');
+      const allowedViews = ['playlist', 'playlists', 'feed', 'discover', 'liked', 'all'];
+      if (lastNav && allowedViews.includes(lastNav.view)) {
+        initialView = lastNav.view;
+        if (lastNav.playlistId && state.playlists.some((p) => p.id === lastNav.playlistId)) {
+          initialPlId = lastNav.playlistId;
+        }
+      }
+    } catch {}
+    await switchView(initialView, initialPlId);
   } catch (err) {
     toast(err.message || 'Ошибка инициализации', 'err');
   }

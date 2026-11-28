@@ -105,6 +105,9 @@ class AmorikDb(
         if ("cover_remote_url" !in plCols) db.execSQL("ALTER TABLE playlists ADD COLUMN cover_remote_url TEXT")
         if ("spotify_id" !in plCols) db.execSQL("ALTER TABLE playlists ADD COLUMN spotify_id TEXT")
         if ("is_pinned" !in plCols) db.execSQL("ALTER TABLE playlists ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
+        runCatching {
+            db.execSQL("UPDATE playlists SET description = '' WHERE description LIKE 'Импортировано (%)' OR description LIKE '%(spotify_import)%'")
+        }
     }
 
     private fun utcNow(): String = Instant.now().toString()
