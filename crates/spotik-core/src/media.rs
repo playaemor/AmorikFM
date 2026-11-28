@@ -1858,7 +1858,39 @@ impl MediaService {
         &self,
         source_url: &str,
         data_saver: bool,
+        title: &str,
+        artist: &str,
+        force_recover: bool,
     ) -> Result<StreamTarget, AppError> {
+        if !force_recover {
+            if let Ok(target) = self.extract_audio_remote(source_url, data_saver).await {
+                return Ok(target);
+            }
+        }
+        let clean_title = if !title.trim().is_empty() {
+            title.trim().to_string()
+        } else {
+            Url::parse(source_url)
+                .ok()
+                .and_then(|u| {
+                    u.path_segments()
+                        .and_then(|s| s.last())
+                        .map(|seg| seg.replace(['-', '_'], " ").trim().to_string())
+                })
+                .unwrap_or_default()
+        };
+        if !clean_title.is_empty() || !artist.trim().is_empty() {
+            let candidates = self
+                .collect_fallback_candidates(artist, &clean_title, 0, Some(source_url))
+                .await;
+            for cand in candidates.into_iter().take(6) {
+                if let Some(ref u) = cand.source_url {
+                    if let Ok(target) = self.extract_audio_remote(u, data_saver).await {
+                        return Ok(target);
+                    }
+                }
+            }
+        }
         self.extract_audio_remote(source_url, data_saver).await
     }
 

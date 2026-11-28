@@ -225,6 +225,12 @@ struct TrackVideoQuery {
 #[derive(Deserialize)]
 struct UrlOnlyQuery {
     url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
+    recover: bool,
 }
 
 #[derive(Deserialize)]
@@ -1872,7 +1878,7 @@ async fn stream_external_media(
     let data_saver = state.settings.read().await.data_saver;
     let target = state
         .media
-        .resolve_external_audio_stream(&q.url, data_saver)
+        .resolve_external_audio_stream(&q.url, data_saver, &q.title, &q.artist, q.recover)
         .await?;
     let resp = stream_target(&state, &headers, target).await?;
     if resp.status() == StatusCode::FORBIDDEN || resp.status() == StatusCode::GONE {
@@ -1882,7 +1888,7 @@ async fn stream_external_media(
             .await;
         let fresh = state
             .media
-            .resolve_external_audio_stream(&q.url, data_saver)
+            .resolve_external_audio_stream(&q.url, data_saver, &q.title, &q.artist, true)
             .await?;
         return stream_target(&state, &headers, fresh).await;
     }

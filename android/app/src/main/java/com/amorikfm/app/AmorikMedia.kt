@@ -406,7 +406,7 @@ class AmorikMedia(
             .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.7").build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.8").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
@@ -538,7 +538,7 @@ class AmorikMedia(
         val req = Request.Builder()
             .url("https://api-partner.spotify.com/pathfinder/v2/query")
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", "AmorikFM/2.1.7")
+            .header("User-Agent", "AmorikFM/2.1.8")
             .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val pfClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
@@ -706,7 +706,7 @@ class AmorikMedia(
     }
 
     private fun fetchYandexJson(url: String): JSONObject {
-        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.7").header("Accept", "application/json").build()
+        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.8").header("Accept", "application/json").build()
         val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
         ymClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -728,7 +728,7 @@ class AmorikMedia(
                 try {
                     val body = FormBody.Builder().add("track-ids", chunk.joinToString(",")).build()
                     val req = Request.Builder().url("https://api.music.yandex.net/tracks")
-                        .header("User-Agent", "AmorikFM/2.1.7").post(body).build()
+                        .header("User-Agent", "AmorikFM/2.1.8").post(body).build()
                     ymClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("result")
@@ -1065,10 +1065,18 @@ class AmorikMedia(
         return srcUrl
     }
 
-    fun resolveExternalAudioStream(url: String, dataSaver: Boolean): StreamTarget {
+    fun resolveExternalAudioStream(
+        url: String,
+        dataSaver: Boolean,
+        title: String = "",
+        artist: String = "",
+        forceRecover: Boolean = false
+    ): StreamTarget {
         val key = "extaud:${sha16(url)}:${if (dataSaver) "ds" else "hq"}"
-        streamCache[key]?.let {
-            if (it.expiresAtMs > System.currentTimeMillis() + 60_000L) return StreamTarget.Remote(it)
+        if (!forceRecover) {
+            streamCache[key]?.let {
+                if (it.expiresAtMs > System.currentTimeMillis() + 60_000L) return StreamTarget.Remote(it)
+            }
         }
         val low = url.lowercase()
         val plat = when {
@@ -1077,7 +1085,36 @@ class AmorikMedia(
             "youtube.com" in low || "youtu.be" in low -> "youtube"
             else -> "web"
         }
-        val target = extractAudioTarget(url, plat, dataSaver)
+        val target = if (!forceRecover && isStreamableUrl(url)) {
+            runCatching { extractAudioTarget(url, plat, dataSaver) }.getOrNull()
+        } else {
+            null
+        } ?: run {
+            val fallbackTitle = title.ifBlank {
+                runCatching {
+                    URI(url).path.trim('/').split('/').lastOrNull()
+                        ?.replace('-', ' ')
+                        ?.replace('_', ' ')
+                        ?.trim()
+                        .orEmpty()
+                }.getOrDefault("")
+            }
+            if (fallbackTitle.isNotBlank() || artist.isNotBlank()) {
+                val candidates = collectFallbackCandidates(fallbackTitle, artist, 0L, url)
+                var chosen: StreamTarget? = null
+                for (cand in candidates.take(6)) {
+                    val u = cand.sourceUrl ?: continue
+                    val res = runCatching { extractAudioTarget(u, cand.platform, dataSaver) }.getOrNull()
+                    if (res != null) {
+                        chosen = res
+                        break
+                    }
+                }
+                chosen
+            } else {
+                null
+            }
+        } ?: extractAudioTarget(url, plat, dataSaver)
         if (target is StreamTarget.Remote) streamCache[key] = target.info
         return target
     }
@@ -1191,10 +1228,40 @@ class AmorikMedia(
     private fun streamHeadersForUrl(streamUrl: String): Map<String, String> {
         val low = streamUrl.lowercase()
         return when {
+            "c=android_vr" in low -> mapOf("User-Agent" to OkHttpDownloader.USER_AGENT)
             "c=ios" in low -> mapOf("User-Agent" to "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)")
             "c=android" in low -> mapOf("User-Agent" to "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip")
             else -> mapOf("User-Agent" to OkHttpDownloader.USER_AGENT)
         }
+    }
+
+    private fun fetchHlsText(url: String): String {
+        val client = OkHttpDownloader.getInstance().client
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", OkHttpDownloader.USER_AGENT)
+            .build()
+        return client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HLS HTTP ${resp.code}")
+            resp.body?.string() ?: ""
+        }
+    }
+
+    private fun downloadBytesSafe(url: String, destFile: File): Boolean {
+        val client = OkHttpDownloader.getInstance().streamClient
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", OkHttpDownloader.USER_AGENT)
+            .build()
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val bytes = resp.body?.bytes() ?: return@use false
+                if (bytes.isEmpty()) return@use false
+                destFile.writeBytes(bytes)
+                true
+            }
+        }.getOrDefault(false)
     }
 
     private fun remuxHlsToPreview(hlsUrl: String, cacheKeySource: String): StreamTarget.LocalFile {
@@ -1205,10 +1272,132 @@ class AmorikMedia(
         }
         val tmp = File(settings.previewDir, "prev_${sha16(cacheKeySource)}.part.m4a")
         tmp.delete()
-        val session = FFmpegKit.executeWithArguments(
-            arrayOf("-y", "-i", hlsUrl, "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp.absolutePath)
-        )
-        if (ReturnCode.isSuccess(session.returnCode) && tmp.isFile && tmp.length() > 2048) {
+
+        // Download HLS manifest + segments via OkHttp (avoids HTTPS/TLS failures inside ffmpeg-kit-audio)
+        val hlsDir = File(settings.previewDir, "hls_${sha16(cacheKeySource)}_${System.nanoTime()}")
+        var localRemuxOk = false
+        try {
+            var manifestUrl = hlsUrl
+            var playlistText = fetchHlsText(manifestUrl)
+            if ("#EXT-X-STREAM-INF" in playlistText) {
+                val childLine = playlistText.lines()
+                    .map { it.trim() }
+                    .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                if (!childLine.isNullOrBlank()) {
+                    manifestUrl = URI(manifestUrl).resolve(childLine).toString()
+                    playlistText = fetchHlsText(manifestUrl)
+                }
+            }
+
+            val baseUri = URI(manifestUrl)
+            val lines = playlistText.lines()
+            val urlToLocal = LinkedHashMap<String, String>()
+            val uriAttrRe = Regex("""URI="([^"]+)"""")
+            var segCounter = 0
+
+            val rewrittenLines = mutableListOf<String>()
+            for (rawLine in lines) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                if (line.startsWith("#")) {
+                    val newLine = if ((line.startsWith("#EXT-X-MAP:") || line.startsWith("#EXT-X-KEY:")) && "URI=\"" in line) {
+                        uriAttrRe.replace(line) { m ->
+                            val rawUri = m.groupValues[1]
+                            val absUrl = runCatching { baseUri.resolve(rawUri).toString() }.getOrDefault(rawUri)
+                            val localName = urlToLocal.getOrPut(absUrl) {
+                                val ext = if (line.startsWith("#EXT-X-KEY:")) "key" else "mp4"
+                                "meta_${segCounter++}.$ext"
+                            }
+                            "URI=\"$localName\""
+                        }
+                    } else {
+                        line
+                    }
+                    rewrittenLines.add(newLine)
+                } else {
+                    val absUrl = runCatching { baseUri.resolve(line).toString() }.getOrDefault(line)
+                    val pathPart = absUrl.substringBefore('?').lowercase()
+                    val ext = when {
+                        pathPart.endsWith(".m4s") -> "m4s"
+                        pathPart.endsWith(".mp4") -> "mp4"
+                        pathPart.endsWith(".mp3") -> "mp3"
+                        pathPart.endsWith(".aac") -> "aac"
+                        pathPart.endsWith(".opus") -> "opus"
+                        pathPart.endsWith(".ogg") -> "ogg"
+                        else -> "ts"
+                    }
+                    val localName = urlToLocal.getOrPut(absUrl) { "seg_${segCounter++}.$ext" }
+                    rewrittenLines.add(localName)
+                }
+            }
+
+            if (urlToLocal.isNotEmpty()) {
+                hlsDir.mkdirs()
+                val entries = urlToLocal.entries.toList()
+                val pool = Executors.newFixedThreadPool(minOf(4, entries.size))
+                val latch = CountDownLatch(entries.size)
+                var failedCount = 0
+                val lock = Any()
+                for ((remote, localName) in entries) {
+                    pool.execute {
+                        try {
+                            if (!downloadBytesSafe(remote, File(hlsDir, localName))) {
+                                synchronized(lock) { failedCount++ }
+                            }
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+                }
+                latch.await(90, TimeUnit.SECONDS)
+                pool.shutdown()
+
+                if (failedCount == 0) {
+                    val localM3u8 = File(hlsDir, "local.m3u8")
+                    localM3u8.writeText(rewrittenLines.joinToString("\n"))
+
+                    val copySession = FFmpegKit.executeWithArguments(
+                        arrayOf(
+                            "-y", "-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto",
+                            "-i", localM3u8.absolutePath, "-vn", "-c:a", "copy", "-movflags", "+faststart",
+                            tmp.absolutePath
+                        )
+                    )
+                    if (ReturnCode.isSuccess(copySession.returnCode) && tmp.isFile && tmp.length() > 2048) {
+                        localRemuxOk = true
+                    } else {
+                        tmp.delete()
+                        val aacSession = FFmpegKit.executeWithArguments(
+                            arrayOf(
+                                "-y", "-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto",
+                                "-i", localM3u8.absolutePath, "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                                tmp.absolutePath
+                            )
+                        )
+                        if (ReturnCode.isSuccess(aacSession.returnCode) && tmp.isFile && tmp.length() > 2048) {
+                            localRemuxOk = true
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            runCatching { hlsDir.deleteRecursively() }
+        }
+
+        if (!localRemuxOk) {
+            tmp.delete()
+            val directSession = FFmpegKit.executeWithArguments(
+                arrayOf(
+                    "-y", "-user_agent", OkHttpDownloader.USER_AGENT,
+                    "-i", hlsUrl, "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                    tmp.absolutePath
+                )
+            )
+            localRemuxOk = ReturnCode.isSuccess(directSession.returnCode) && tmp.isFile && tmp.length() > 2048
+        }
+
+        if (localRemuxOk && tmp.isFile && tmp.length() > 2048) {
             dest.delete()
             if (!tmp.renameTo(dest)) {
                 tmp.copyTo(dest, overwrite = true)
@@ -1248,22 +1437,53 @@ class AmorikMedia(
         }
         val ex = svc.getStreamExtractor(sourceUrl)
         ex.fetchPage()
-        val audioStreams: List<AudioStream> = (ex.audioStreams ?: emptyList())
+        val allAudioStreams: List<AudioStream> = (ex.audioStreams ?: emptyList())
             .filter { it.isUrl && !it.content.isNullOrBlank() }
-        if (audioStreams.isEmpty()) throw IllegalStateException("Аудиопоток не найден")
+        val fullAudioStreams = allAudioStreams.filter { "/preview/" !in it.content.lowercase() }
+        val audioStreams = fullAudioStreams.ifEmpty {
+            if ("soundcloud.com" in sourceUrl.lowercase() && allAudioStreams.isNotEmpty()) {
+                // Skip 30s Go+ preview snippets so fallback finds full version
+                emptyList()
+            } else {
+                allAudioStreams
+            }
+        }
+        if (audioStreams.isEmpty()) {
+            val muxedFallback = (ex.videoStreams ?: emptyList())
+                .filter { it.isUrl && !it.content.isNullOrBlank() && !it.isVideoOnly && it.format == MediaFormat.MPEG_4 }
+                .firstOrNull { ".m3u8" !in it.content.lowercase() }
+            if (muxedFallback != null) {
+                return StreamTarget.Remote(
+                    RemoteStreamInfo(
+                        url = muxedFallback.content,
+                        mime = "audio/mp4",
+                        headers = streamHeadersForUrl(muxedFallback.content),
+                        expiresAtMs = System.currentTimeMillis() + 15 * 60_000L
+                    )
+                )
+            }
+            throw IllegalStateException("Аудиопоток не найден")
+        }
 
         val progressive = audioStreams.filter {
             it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && ".m3u8" !in it.content.lowercase()
         }
         val pool = progressive.ifEmpty { audioStreams }
-        val compatible = pool.filter { it.format == MediaFormat.M4A || it.format == MediaFormat.WEBMA_OPUS || it.format == MediaFormat.MP3 }
-            .ifEmpty { pool }
+        val compatible = pool.filter {
+            it.format == MediaFormat.M4A || it.format == MediaFormat.WEBMA_OPUS || it.format == MediaFormat.MP3 || it.format == MediaFormat.OPUS
+        }.ifEmpty { pool }
 
         val picked = if (dataSaver) {
             compatible.minByOrNull { it.averageBitrate.takeIf { b -> b > 0 } ?: 128 }
         } else {
             compatible.maxByOrNull {
-                (if (it.format == MediaFormat.M4A) 20 else 0) + (it.averageBitrate.coerceAtLeast(64))
+                val fmtBoost = when (it.format) {
+                    MediaFormat.M4A -> 30
+                    MediaFormat.MP3 -> 20
+                    MediaFormat.WEBMA_OPUS -> 10
+                    else -> 0
+                }
+                fmtBoost + (it.averageBitrate.coerceAtLeast(64))
             }
         } ?: compatible.first()
 
@@ -1275,6 +1495,7 @@ class AmorikMedia(
             MediaFormat.M4A -> "audio/mp4"
             MediaFormat.MP3 -> "audio/mpeg"
             MediaFormat.WEBMA_OPUS, MediaFormat.WEBMA -> "audio/webm"
+            MediaFormat.OPUS -> "audio/ogg; codecs=opus"
             else -> "audio/mp4"
         }
         return StreamTarget.Remote(
@@ -2019,7 +2240,7 @@ class AmorikMedia(
             if (art.isBlank() || cleanTitle.isBlank()) continue
             val lovhUrl = "https://api.lyrics.ovh/v1/${encPath(art)}/${encPath(cleanTitle)}"
             val txt = runCatching {
-                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.7").build()
+                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.8").build()
                 http.newCall(req).execute().use { r ->
                     if (!r.isSuccessful) null
                     else JSONObject(r.body?.string() ?: "{}").optString("lyrics", "").trim().takeIf { it.isNotEmpty() }
@@ -2057,7 +2278,7 @@ class AmorikMedia(
         var url = "https://lrclib.net/api/get?track_name=${encParam(title)}&artist_name=${encParam(artist)}"
         if (durationMs > 0) url += "&duration=${maxOf(1L, durationMs / 1000L)}"
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.7").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.8").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) null else lrclibJsonToResult(JSONObject(r.body?.string() ?: "{}"))
             }
@@ -2066,7 +2287,7 @@ class AmorikMedia(
 
     private fun fetchLrclibSearch(url: String, wantTitle: String, wantArtist: String, durationMs: Long): JSONObject? {
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.7").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.8").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null
                 val arr = JSONArray(r.body?.string() ?: "[]")

@@ -1148,6 +1148,18 @@ body.has-backdrop .hero-header {
   gap: 2px;
 }
 
+.actions-head-short {
+  display: none;
+}
+
+.track-cached-dot {
+  display: none;
+  color: var(--accent);
+  font-weight: 800;
+  font-size: 11px;
+  margin-right: 4px;
+}
+
 .dl-btn.cached {
   color: var(--accent);
 }
@@ -1243,7 +1255,7 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
 
 .text-input.grow {
   flex: 1;
-  min-width: 220px;
+  min-width: 120px;
 }
 
 .platform-pills, .chip-row {
@@ -2314,8 +2326,17 @@ body.perf-mode .lyrics-modal-box {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
   margin-bottom: 18px;
+}
+.pl-catalog-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  margin-left: auto;
+  flex-shrink: 0;
 }
 .pl-catalog-header h1 {
   font-size: 24px;
@@ -2409,10 +2430,33 @@ body.perf-mode .lyrics-modal-box {
     transition: none;
   }
   .pl-catalog-wrap {
-    padding: 16px 14px 28px;
+    padding: 14px 12px 28px;
+  }
+  .pl-catalog-header h1 {
+    font-size: 20px;
+  }
+  .pl-catalog-actions .pill-cta,
+  .pl-catalog-actions .pill-secondary {
+    padding: 7px 11px;
+    font-size: 12.5px;
+    white-space: nowrap;
   }
   .pl-catalog-grid {
     grid-template-columns: 1fr;
+  }
+  .discover-page {
+    padding: 12px 10px;
+    gap: 14px;
+  }
+  .discover-hero h1 {
+    font-size: 21px;
+  }
+  .glass-card {
+    padding: 14px 12px;
+    border-radius: var(--radius-md);
+  }
+  .text-input.grow {
+    min-width: 0;
   }
   .app-shell {
     grid-template-columns: 1fr;
@@ -2430,11 +2474,14 @@ body.perf-mode .lyrics-modal-box {
     border: none;
   }
   .topbar {
-    padding: 8px 10px;
-    gap: 8px;
+    padding: 8px;
+    gap: 6px;
   }
   .topbar-actions {
-    gap: 6px;
+    gap: 4px;
+  }
+  .topbar .icon-btn {
+    padding: 6px;
   }
   .topbar .pill-cta,
   .topbar .pill-secondary {
@@ -2486,19 +2533,56 @@ body.perf-mode .lyrics-modal-box {
     justify-content: center;
   }
   .action-bar {
-    padding: 12px 16px;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .action-bar-left,
+  .action-bar-right {
+    gap: 6px;
+  }
+  .big-play-btn {
+    width: 44px;
+    height: 44px;
+  }
+  .action-bar .pill-secondary {
+    padding: 6px 10px;
+    font-size: 12px;
   }
   .track-table-wrap {
-    padding: 0 8px;
+    padding: 0 6px;
   }
   .track-table-head .col-source,
-  .track-row .track-source-col {
+  .track-row .track-source-col,
+  .track-actions-col [data-dl-id],
+  .track-actions-col [data-addpl-id] {
     display: none !important;
   }
+  .track-row .row-hover-only {
+    opacity: 1 !important;
+  }
+  .actions-head-full {
+    display: none;
+  }
+  .actions-head-short {
+    display: inline;
+  }
+  .track-cached-dot {
+    display: inline;
+  }
   .track-table-head, .track-row {
-    grid-template-columns: 36px minmax(0, 1fr) auto 58px;
+    grid-template-columns: 30px minmax(0, 1fr) 54px 40px;
+    gap: 6px;
+    padding: 7px 6px;
+  }
+  .track-main-col {
     gap: 8px;
-    padding: 8px 8px;
+  }
+  .track-thumb {
+    width: 36px;
+    height: 36px;
+  }
+  .track-actions-col .icon-btn {
+    padding: 4px;
   }
   .player-bar {
     grid-column: 1;
@@ -2653,14 +2737,35 @@ body.perf-mode .lyrics-modal-box {
 
 @container tracktable (max-width: 539px) {
   .track-table-head .col-source,
-  .track-row .track-source-col {
+  .track-row .track-source-col,
+  .track-actions-col [data-dl-id],
+  .track-actions-col [data-addpl-id] {
     display: none !important;
+  }
+  .track-row .row-hover-only {
+    opacity: 1 !important;
+  }
+  .actions-head-full {
+    display: none;
+  }
+  .actions-head-short {
+    display: inline;
+  }
+  .track-cached-dot {
+    display: inline;
   }
   .track-table-head,
   .track-row {
-    grid-template-columns: 36px minmax(0, 1fr) auto 58px;
+    grid-template-columns: 30px minmax(0, 1fr) 54px 40px;
+    gap: 6px;
+    padding: 7px 6px;
+  }
+  .track-main-col {
     gap: 8px;
-    padding: 8px;
+  }
+  .track-thumb {
+    width: 36px;
+    height: 36px;
   }
   .track-actions-col .icon-btn {
     padding: 4px;

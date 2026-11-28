@@ -1564,7 +1564,7 @@ function extEntryToPlayerTrack(item) {
     source_title: item.source_title || item.title || '',
     cover_url: extThumbSrc(item.thumbnail),
     cover_remote_url: item.thumbnail || null,
-    stream_url: `/api/media/stream-external?url=${encodeURIComponent(item.source_url || '')}`,
+    stream_url: `/api/media/stream-external?url=${encodeURIComponent(item.source_url || '')}&title=${encodeURIComponent(item.title || '')}&artist=${encodeURIComponent(item.artist || '')}`,
     is_liked: false,
     is_cached: false,
   };
@@ -1821,7 +1821,7 @@ async function renderPlaylistsCatalogView() {
           <h1>Мои плейлисты</h1>
           <p class="pl-catalog-sub">${list.length} · выберите плейлист</p>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <div class="pl-catalog-actions">
           <button class="pill-secondary" id="catImportBtn">+ Импорт</button>
           <button class="pill-cta" id="catCreatePlBtn">Создать</button>
         </div>
@@ -2343,6 +2343,7 @@ function renderTrackRowsSliceHtml(tracks, startIdx, endIdx, draggable) {
             <div class="track-text">
               <div class="track-title">${esc(t.title)}</div>
               <div class="track-sub">
+                ${t.is_cached ? '<span class="track-cached-dot" title="Скачано офлайн">✓</span>' : ''}
                 ${t.is_explicit ? '<span class="explicit-badge">E</span>' : ''}
                 <span>${esc(t.artist)}</span>
               </div>
@@ -2404,7 +2405,7 @@ function renderTrackTableHtml(tracks, draggable, sortKey = 'custom') {
       <button type="button" class="sort-col-btn sort-col-center ${isAdded ? 'is-sorted' : ''}" data-sort-col="added" title="Сортировать по дате добавления">${addedLabel}</button>
       <button type="button" class="sort-col-btn ${isTitle ? 'is-sorted' : ''}" data-sort-col="title" title="Сортировать: Название А–Я / Я–А / Исполнитель">${titleLabel}</button>
       <button type="button" class="col-source sort-col-btn ${isSource ? 'is-sorted' : ''}" data-sort-col="source" title="Сортировать по источнику">${sourceLbl}</button>
-      <div style="text-align:right">Действия</div>
+      <div style="text-align:right"><span class="actions-head-full">Действия</span><span class="actions-head-short">···</span></div>
       <button type="button" class="sort-col-btn sort-col-right ${isDur ? 'is-sorted' : ''}" data-sort-col="duration" title="Сортировать по длительности">${durLabel}</button>
     </div>
     <div id="trackTableRows">${rows}</div>
@@ -4193,7 +4194,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row setting-row-col">
           <div>
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.7')})</div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.8')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
           </div>
           <div class="setting-row-actions">
@@ -4362,7 +4363,7 @@ async function openSettingsModal(initialTab = 'appearance') {
             }
             instBtn.classList.remove('hidden');
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.7'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.8'}`;
             instBtn.classList.add('hidden');
             if (notesBox) notesBox.classList.add('hidden');
           }
