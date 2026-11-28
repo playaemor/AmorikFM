@@ -1789,6 +1789,12 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
   padding: 18px;
 }
 
+.modal-backdrop.is-lyrics {
+  background: rgba(6, 10, 16, 0.30);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
+
 .modal-dialog {
   width: 100%;
   max-width: 640px;
@@ -1799,6 +1805,22 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
   border-radius: var(--radius-lg);
   padding: 24px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
+}
+
+.modal-backdrop.is-lyrics .modal-dialog {
+  background: var(--bg-glass-panel);
+  backdrop-filter: blur(26px) saturate(145%);
+  -webkit-backdrop-filter: blur(26px) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+body.perf-mode .modal-backdrop.is-lyrics,
+body.perf-mode .modal-backdrop.is-lyrics .modal-dialog,
+body.perf-mode .mobile-lyrics-panel,
+body.perf-mode .lyrics-modal-box {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .modal-title {
@@ -2055,8 +2077,11 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
   overflow-y: auto;
   padding: 14px 16px;
   border-radius: var(--radius-md);
-  background: rgba(0, 0, 0, 0.28);
-  border: 1px solid var(--border-subtle);
+  background: rgba(12, 16, 26, 0.30);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2112,32 +2137,61 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
 .lyrics-modal-box {
   max-height: 54vh;
   overflow-y: auto;
-  padding: 14px 16px;
+  padding: 16px 18px;
   border-radius: var(--radius-md);
-  background: rgba(128, 128, 140, 0.08);
-  border: 1px solid var(--border-subtle);
+  background: rgba(12, 16, 26, 0.24);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 .lyrics-line {
-  font-size: 15px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-  padding: 4px 8px;
-  border-radius: 6px;
+  font-size: 16px;
+  line-height: 1.55;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--text-primary) 54%, transparent);
+  padding: 6px 10px;
+  border-radius: 8px;
   cursor: pointer;
-  transition: color 0.16s, background 0.16s, transform 0.16s;
+  transform-origin: left center;
+  transition: color 0.18s, background 0.2s, transform 0.22s ease, opacity 0.2s;
+}
+.lyrics-line.is-past {
+  color: color-mix(in srgb, var(--text-primary) 68%, transparent);
 }
 .lyrics-line:hover {
   color: var(--text-primary);
-  background: rgba(128, 128, 140, 0.12);
+  background: rgba(255, 255, 255, 0.08);
 }
 .lyrics-line.active {
-  color: var(--accent);
   font-weight: 700;
-  font-size: 16px;
-  background: rgba(0, 229, 163, 0.12);
+  font-size: 18px;
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  transform: scale(1.015);
+}
+.lyric-word {
+  display: inline;
+  transition: filter 0.14s ease;
+}
+.lyrics-line.active .lyric-word {
+  background-image: linear-gradient(
+    90deg,
+    var(--accent) var(--wp, 0%),
+    color-mix(in srgb, var(--text-primary) 72%, transparent) var(--wp, 0%)
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.lyrics-line.active .lyric-word.filling,
+.lyrics-line.active .lyric-word.lit {
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--accent) 55%, transparent));
 }
 .lyrics-plain {
   white-space: pre-wrap;

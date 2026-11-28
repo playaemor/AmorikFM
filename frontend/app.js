@@ -889,6 +889,11 @@ function initAudioListeners() {
         : ((state.player.currentTrack && state.player.currentTrack.duration_ms) || 0) / 1000;
       setSeekUi(a.currentTime || 0, dur);
     }
+    const tr = state.player.currentTrack;
+    if (tr && tr.id && !tr.isExternal && !tr._metaSyncedOnPlay) {
+      tr._metaSyncedOnPlay = true;
+      api(`/api/tracks/${tr.id}`).then((fresh) => applyRefreshedTrackMeta(fresh)).catch(() => {});
+    }
     pushNativeAndStoreState(true);
   });
 
@@ -1000,7 +1005,7 @@ function recoverAudioPlayback(tr, a, forceRecover = false) {
     setTimeout(() => {
       if (state.player.currentTrack !== tr || state.player.cursor !== retrySeq) return;
       const sep = baseSrc.includes('?') ? '&' : '?';
-      const recParam = forceRecover ? 'recover=1&' : '';
+      const recParam = forceRecover ? 'recover=true&' : '';
       a.src = `${baseSrc}${sep}${recParam}_r=${Date.now()}`;
       if (resumeSec > 1.5) {
         const restorePos = () => {
@@ -1303,7 +1308,10 @@ function playCurrentCursor() {
   }
   schedulePrewarmNext(tr);
   if (state.lyrics.mobileOpen) {
-    loadTrackLyrics(tr).then(() => renderMobileLyricsPanel()).catch(() => {});
+    loadTrackLyrics(tr).then(() => {
+      renderMobileLyricsPanel();
+      startLyricsAnimationLoop();
+    }).catch(() => {});
   }
   setupTrackVideoBackground(tr);
 }
@@ -3333,27 +3341,78 @@ function openTrackContextMenu(track, x, y, playlistId) {
 
 function parseLrcLines(syncedText) {
   if (!syncedText) return [];
-  const lines = [];
-  const timeRe = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+  const rawEntries = [];
+  const lineTimeRe = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+  const wordTimeRe = /<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>/g;
+  const parseTs = (m) => {
+    const mins = parseInt(m[1], 10);
+    const secs = parseInt(m[2], 10);
+    const msRaw = (m[3] || '0').padEnd(3, '0').slice(0, 3);
+    return mins * 60 + secs + parseInt(msRaw, 10) / 1000;
+  };
+
   for (const rawLine of String(syncedText).split(/\r?\n/)) {
     const stamps = [];
     let m;
-    timeRe.lastIndex = 0;
-    while ((m = timeRe.exec(rawLine)) !== null) {
-      const mins = parseInt(m[1], 10);
-      const secs = parseInt(m[2], 10);
-      const msRaw = (m[3] || '0').padEnd(3, '0').slice(0, 3);
-      const frac = parseInt(msRaw, 10) / 1000;
-      stamps.push(mins * 60 + secs + frac);
+    lineTimeRe.lastIndex = 0;
+    while ((m = lineTimeRe.exec(rawLine)) !== null) {
+      stamps.push(parseTs(m));
     }
-    const body = rawLine.replace(/\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/g, '').trim();
-    if (!body) continue;
+    const afterLine = rawLine.replace(/\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/g, '').trim();
+    const plainBody = afterLine.replace(/<\d{1,3}:\d{2}(?:\.\d{1,3})?>/g, '').replace(/\s+/g, ' ').trim();
+    if (!plainBody) continue;
+
+    // Parse enhanced <mm:ss.xx> word timestamps if present
+    const enhancedWords = [];
+    if (stamps.length === 1 && wordTimeRe.test(afterLine)) {
+      wordTimeRe.lastIndex = 0;
+      const parts = afterLine.split(/<(\d{1,3}:\d{2}(?:\.\d{1,3})?)>/g);
+      let curT = stamps[0];
+      for (let i = 0; i < parts.length; i++) {
+        if (i % 2 === 1) {
+          const tm = /^(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?$/.exec(parts[i]);
+          if (tm) curT = parseTs(tm);
+        } else if (parts[i].trim()) {
+          enhancedWords.push({ text: parts[i].trim(), startSec: curT, endSec: curT + 0.45 });
+        }
+      }
+      for (let wi = 0; wi + 1 < enhancedWords.length; wi++) {
+        enhancedWords[wi].endSec = Math.max(enhancedWords[wi].startSec + 0.12, enhancedWords[wi + 1].startSec);
+      }
+    }
+
     for (const ts of stamps) {
-      lines.push({ timeSec: ts, text: body });
+      rawEntries.push({
+        timeSec: ts,
+        text: plainBody,
+        words: enhancedWords.length ? enhancedWords : null,
+      });
     }
   }
-  lines.sort((a, b) => a.timeSec - b.timeSec);
-  return lines;
+  rawEntries.sort((a, b) => a.timeSec - b.timeSec);
+
+  for (let i = 0; i < rawEntries.length; i++) {
+    const item = rawEntries[i];
+    const nextTs = i + 1 < rawEntries.length ? rawEntries[i + 1].timeSec : item.timeSec + 4.2;
+    const dur = Math.max(0.75, Math.min(7.5, nextTs - item.timeSec - 0.08));
+    item.endSec = item.timeSec + dur;
+    if (!item.words) {
+      const tokens = item.text.split(/\s+/).filter(Boolean);
+      const weights = tokens.map((t) => Math.max(1.5, t.length + 1.4));
+      const sumW = weights.reduce((a, b) => a + b, 0) || 1;
+      let cursor = item.timeSec;
+      item.words = tokens.map((tok, idx) => {
+        const wDur = dur * (weights[idx] / sumW);
+        const w = { text: tok, startSec: cursor, endSec: cursor + Math.max(0.08, wDur) };
+        cursor += wDur;
+        return w;
+      });
+    } else if (item.words.length) {
+      const lastW = item.words[item.words.length - 1];
+      lastW.endSec = Math.max(lastW.startSec + 0.25, Math.min(item.endSec, lastW.endSec));
+    }
+  }
+  return rawEntries;
 }
 
 function trackLyricsKey(track) {
@@ -3409,12 +3468,20 @@ function renderLyricsBodyHtml() {
     const curSec = els.audioPlayer ? els.audioPlayer.currentTime || 0 : 0;
     let activeIdx = -1;
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].timeSec <= curSec + 0.35) activeIdx = i;
+      if (lines[i].timeSec <= curSec + 0.25) activeIdx = i;
       else break;
     }
     state.lyrics.activeLineIdx = activeIdx;
     return lines
-      .map((l, i) => `<div class="lyrics-line ${i === activeIdx ? 'active' : ''}" data-lyric-sec="${l.timeSec.toFixed(2)}" data-lyric-idx="${i}">${esc(l.text)}</div>`)
+      .map((l, i) => {
+        const cls = i === activeIdx ? 'active' : (activeIdx >= 0 && i < activeIdx ? 'is-past' : '');
+        const wordsHtml = (l.words || []).map((w) => {
+          const pct = curSec >= w.endSec ? 100 : (curSec <= w.startSec ? 0 : (((curSec - w.startSec) / Math.max(0.08, w.endSec - w.startSec)) * 100));
+          const wCls = pct >= 99.5 ? 'lit' : (pct > 0 ? 'filling' : '');
+          return `<span class="lyric-word ${wCls}" data-ws="${w.startSec.toFixed(3)}" data-we="${w.endSec.toFixed(3)}" style="--wp:${pct.toFixed(1)}%">${esc(w.text)}</span>`;
+        }).join(' ');
+        return `<div class="lyrics-line ${cls}" data-lyric-sec="${l.timeSec.toFixed(2)}" data-lyric-idx="${i}">${wordsHtml}</div>`;
+      })
       .join('');
   }
   if (d && d.plain_lyrics) {
@@ -3434,9 +3501,61 @@ function bindLyricsSeekClicks(container) {
           state.player.wantPlaying = true;
           els.audioPlayer.play().catch(() => {});
         }
+        updateSyncedLyricsHighlight(sec);
       }
     };
   });
+}
+
+let lyricsAnimRaf = 0;
+
+function stopLyricsAnimationLoop() {
+  if (lyricsAnimRaf) {
+    cancelAnimationFrame(lyricsAnimRaf);
+    lyricsAnimRaf = 0;
+  }
+}
+
+function startLyricsAnimationLoop() {
+  stopLyricsAnimationLoop();
+  const step = () => {
+    const modalOpen = Boolean($('lyricsModalBox') && els.modalBackdrop && !els.modalBackdrop.classList.contains('hidden'));
+    const mobileOpen = Boolean(state.lyrics.mobileOpen && els.mobileLyricsPanel && !els.mobileLyricsPanel.classList.contains('hidden') && els.mobilePlayerSheet && !els.mobilePlayerSheet.classList.contains('hidden'));
+    if (!modalOpen && !mobileOpen) {
+      lyricsAnimRaf = 0;
+      return;
+    }
+    if (els.audioPlayer && state.lyrics.parsedLines && state.lyrics.parsedLines.length) {
+      updateSyncedLyricsHighlight(els.audioPlayer.currentTime || 0);
+    }
+    lyricsAnimRaf = requestAnimationFrame(step);
+  };
+  lyricsAnimRaf = requestAnimationFrame(step);
+}
+
+function bindLyricsScrollPause(box) {
+  if (!box || box._scrollPauseBound) return;
+  box._scrollPauseBound = true;
+  const pause = () => { state.lyrics.userScrollUntil = Date.now() + 4500; };
+  box.addEventListener('wheel', pause, { passive: true });
+  box.addEventListener('touchstart', pause, { passive: true });
+}
+
+function scrollLyricsBoxToCurrent(box, smooth = false) {
+  if (!box || box.classList.contains('hidden')) return;
+  const target = box.querySelector('.lyrics-line.active');
+  if (target) {
+    target.scrollIntoView({ block: 'center', behavior: smooth ? 'smooth' : 'auto' });
+    return;
+  }
+  const a = els.audioPlayer;
+  if (a && Number.isFinite(a.duration) && a.duration > 10 && (a.currentTime || 0) > 2) {
+    const maxScroll = Math.max(0, box.scrollHeight - box.clientHeight);
+    if (maxScroll > 0) {
+      const ratio = Math.max(0, Math.min(1, a.currentTime / a.duration));
+      box.scrollTo({ top: maxScroll * ratio, behavior: smooth ? 'smooth' : 'auto' });
+    }
+  }
 }
 
 function updateSyncedLyricsHighlight(currentSec) {
@@ -3444,20 +3563,42 @@ function updateSyncedLyricsHighlight(currentSec) {
   if (!lines || !lines.length) return;
   let activeIdx = -1;
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].timeSec <= currentSec + 0.35) activeIdx = i;
+    if (lines[i].timeSec <= currentSec + 0.25) activeIdx = i;
     else break;
   }
-  if (activeIdx === state.lyrics.activeLineIdx) return;
+  const lineChanged = activeIdx !== state.lyrics.activeLineIdx;
   state.lyrics.activeLineIdx = activeIdx;
+  const canAutoScroll = Date.now() >= (state.lyrics.userScrollUntil || 0);
 
   [ $('lyricsModalBox'), els.mobileLyricsPanel ].forEach((box) => {
     if (!box || box.classList.contains('hidden')) return;
-    box.querySelectorAll('.lyrics-line.active').forEach((el) => el.classList.remove('active'));
+    if (lineChanged) {
+      box.querySelectorAll('.lyrics-line').forEach((el) => {
+        const idx = Number(el.dataset.lyricIdx);
+        el.classList.toggle('active', idx === activeIdx);
+        el.classList.toggle('is-past', activeIdx >= 0 && idx < activeIdx);
+        if (idx !== activeIdx) {
+          el.querySelectorAll('.lyric-word').forEach((w) => {
+            w.classList.remove('filling', 'lit');
+            w.style.setProperty('--wp', idx < activeIdx ? '100%' : '0%');
+          });
+        }
+      });
+      if (activeIdx >= 0 && canAutoScroll) {
+        scrollLyricsBoxToCurrent(box, true);
+      }
+    }
     if (activeIdx >= 0) {
       const target = box.querySelector(`.lyrics-line[data-lyric-idx="${activeIdx}"]`);
       if (target) {
-        target.classList.add('active');
-        target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        target.querySelectorAll('.lyric-word').forEach((w) => {
+          const ws = Number(w.dataset.ws);
+          const we = Number(w.dataset.we);
+          const pct = currentSec >= we ? 100 : (currentSec <= ws ? 0 : (((currentSec - ws) / Math.max(0.08, we - ws)) * 100));
+          w.style.setProperty('--wp', `${pct.toFixed(1)}%`);
+          w.classList.toggle('lit', pct >= 99.5);
+          w.classList.toggle('filling', pct > 0 && pct < 99.5);
+        });
       }
     }
   });
@@ -3470,7 +3611,12 @@ function setMobileLyricsVisible(show) {
   if (els.mobileSheetLyricsBtn) els.mobileSheetLyricsBtn.classList.toggle('active', !!show);
   if (show && state.player.currentTrack) {
     renderMobileLyricsPanel();
-    loadTrackLyrics(state.player.currentTrack).then(() => renderMobileLyricsPanel()).catch(() => {});
+    loadTrackLyrics(state.player.currentTrack).then(() => {
+      renderMobileLyricsPanel();
+      startLyricsAnimationLoop();
+    }).catch(() => {});
+  } else {
+    stopLyricsAnimationLoop();
   }
 }
 
@@ -3490,6 +3636,9 @@ function renderMobileLyricsPanel() {
     <div id="mLyricsLinesWrap">${renderLyricsBodyHtml()}</div>
   `;
   bindLyricsSeekClicks($('mLyricsLinesWrap'));
+  bindLyricsScrollPause(panel);
+  state.lyrics.userScrollUntil = 0;
+  requestAnimationFrame(() => scrollLyricsBoxToCurrent(panel, false));
   if ($('mLyricRefreshBtn')) {
     $('mLyricRefreshBtn').onclick = () => {
       state.lyrics.loading = true;
@@ -3532,10 +3681,17 @@ async function openTrackLyricsModal(track, startEditing = false) {
           <button class="pill-cta" id="mLyricsCloseBtn">Закрыть</button>
         </div>
       </div>
-    `);
+    `, 'is-lyrics');
 
     if (!editMode) {
-      bindLyricsSeekClicks($('lyricsModalBox'));
+      const box = $('lyricsModalBox');
+      bindLyricsSeekClicks(box);
+      bindLyricsScrollPause(box);
+      state.lyrics.userScrollUntil = 0;
+      requestAnimationFrame(() => scrollLyricsBoxToCurrent(box, false));
+      startLyricsAnimationLoop();
+    } else {
+      stopLyricsAnimationLoop();
     }
     $('mLyricsCloseBtn').onclick = closeModal;
     if ($('mLyricsRefreshBtn')) {
@@ -3579,12 +3735,15 @@ async function openTrackLyricsModal(track, startEditing = false) {
   }
 }
 
-function showModal(html) {
+function showModal(html, backdropClass = '') {
+  els.modalBackdrop.classList.toggle('is-lyrics', backdropClass === 'is-lyrics');
   els.modalDialog.innerHTML = html;
   els.modalBackdrop.classList.remove('hidden');
 }
 
 function closeModal() {
+  stopLyricsAnimationLoop();
+  els.modalBackdrop.classList.remove('is-lyrics');
   els.modalBackdrop.classList.add('hidden');
   els.modalDialog.innerHTML = '';
 }
@@ -3996,7 +4155,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row" style="align-items:flex-start">
           <div style="flex:1;min-width:0">
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.5')})</div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.6')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
             ${latestUpdateInfo && latestUpdateInfo.has_update && latestUpdateInfo.notes ? `<div class="update-notes-box" id="sUpdateNotesBox">${esc(latestUpdateInfo.notes)}</div>` : '<div class="update-notes-box hidden" id="sUpdateNotesBox"></div>'}
           </div>
@@ -4165,7 +4324,7 @@ async function openSettingsModal(initialTab = 'appearance') {
             }
             instBtn.classList.remove('hidden');
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.5'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.6'}`;
             instBtn.classList.add('hidden');
             if (notesBox) notesBox.classList.add('hidden');
           }

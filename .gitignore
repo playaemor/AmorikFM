@@ -31,3 +31,7 @@ Thumbs.db
 мой_плейлист_*.json
 *.docx
 ~$*.docx
+*.jks
+*.keystore
+android/keystore.properties
+RELEASE_NOTES.md

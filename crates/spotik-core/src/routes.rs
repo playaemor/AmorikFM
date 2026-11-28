@@ -4,7 +4,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::io::SeekFrom;
 use std::path::PathBuf;
@@ -218,7 +218,7 @@ struct ImportTextPayload {
 
 #[derive(Deserialize)]
 struct TrackVideoQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
     force: bool,
 }
 
@@ -239,7 +239,7 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 struct ExternalVideoQuery {
     url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
     force: bool,
 }
 
@@ -259,9 +259,30 @@ struct UpdateSettingsPayload {
     auto_cache_frequent: Option<bool>,
 }
 
+fn deserialize_flexible_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrStr {
+        B(bool),
+        S(String),
+        I(i64),
+    }
+    match BoolOrStr::deserialize(deserializer)? {
+        BoolOrStr::B(b) => Ok(b),
+        BoolOrStr::I(i) => Ok(i != 0),
+        BoolOrStr::S(s) => {
+            let clean = s.trim().to_lowercase();
+            Ok(matches!(clean.as_str(), "1" | "true" | "yes" | "on"))
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct TrackStreamQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
     recover: bool,
 }
 
@@ -273,7 +294,7 @@ struct CacheTrackPayload {
 
 #[derive(Deserialize, Default)]
 struct LyricsQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
     refresh: bool,
 }
 

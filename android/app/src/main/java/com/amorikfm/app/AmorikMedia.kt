@@ -20,6 +20,7 @@ import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.StreamingService
 import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.File
@@ -405,7 +406,7 @@ class AmorikMedia(
             .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.5").build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.6").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
@@ -537,7 +538,7 @@ class AmorikMedia(
         val req = Request.Builder()
             .url("https://api-partner.spotify.com/pathfinder/v2/query")
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", "AmorikFM/2.1.5")
+            .header("User-Agent", "AmorikFM/2.1.6")
             .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val pfClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
@@ -705,7 +706,7 @@ class AmorikMedia(
     }
 
     private fun fetchYandexJson(url: String): JSONObject {
-        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.5").header("Accept", "application/json").build()
+        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.6").header("Accept", "application/json").build()
         val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
         ymClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -727,7 +728,7 @@ class AmorikMedia(
                 try {
                     val body = FormBody.Builder().add("track-ids", chunk.joinToString(",")).build()
                     val req = Request.Builder().url("https://api.music.yandex.net/tracks")
-                        .header("User-Agent", "AmorikFM/2.1.5").post(body).build()
+                        .header("User-Agent", "AmorikFM/2.1.6").post(body).build()
                     ymClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("result")
@@ -932,42 +933,63 @@ class AmorikMedia(
             }
         }
 
-        val firstRes = if (resolvedUrl.startsWith("http")) {
-            runCatching { extractBestAudioRemote(resolvedUrl, plat, dataSaver) }
+        val firstRes = if (isStreamableUrl(resolvedUrl)) {
+            runCatching { extractAudioTarget(resolvedUrl, plat, dataSaver) }
         } else {
             Result.failure(IllegalStateException("Пустой источник"))
         }
-        val info = firstRes.getOrElse { firstErr ->
+        val target = firstRes.getOrElse { firstErr ->
             val bad = if (resolvedUrl.startsWith("http")) resolvedUrl else track.optString("source_url", "")
-            val recovered = resolveWorkingCandidateFallback(trackId, track, bad.ifBlank { null }, dataSaver)
+            resolveWorkingCandidateFallback(trackId, track, bad.ifBlank { null }, dataSaver)
                 ?: throw firstErr
-            recovered
         }
-        streamCache[cacheKey] = info
-        return StreamTarget.Remote(info)
+        if (target is StreamTarget.Remote) {
+            streamCache[cacheKey] = target.info
+        }
+        return target
     }
 
     private fun collectFallbackCandidates(title: String, artist: String, expectedDurMs: Long, badUrl: String?): List<MediaItem> {
         val baseQ = "$artist - $title".trim().trimStart('-').trim()
         val altQ = "$artist $title audio".trim()
         val scQ = "$artist $title".trim()
-        val lists = listOf(
-            searchMedia(baseQ, "youtube", 1, 5),
-            searchMedia(altQ, "youtube", 1, 4),
-            searchMedia(scQ, "soundcloud", 1, 4)
-        )
+        val ytRes = java.util.Collections.synchronizedList(mutableListOf<MediaItem>())
+        val scRes = java.util.Collections.synchronizedList(mutableListOf<MediaItem>())
+        val latch = CountDownLatch(3)
+        val exec = Executors.newFixedThreadPool(3)
+        exec.execute { try { ytRes.addAll(searchMedia(baseQ, "youtube", 1, 5)) } finally { latch.countDown() } }
+        exec.execute { try { ytRes.addAll(searchMedia(altQ, "youtube", 1, 4)) } finally { latch.countDown() } }
+        exec.execute { try { scRes.addAll(searchMedia(scQ, "soundcloud", 1, 4)) } finally { latch.countDown() } }
+        latch.await(20, TimeUnit.SECONDS)
+        exec.shutdown()
+
         val seen = HashSet<String>()
         if (!badUrl.isNullOrBlank()) seen.add(badUrl)
+        val ytCands = mutableListOf<MediaItem>()
+        for (item in ytRes) {
+            val u = item.sourceUrl
+            if (!u.isNullOrBlank() && seen.add(u)) ytCands.add(item)
+        }
+        val scCands = mutableListOf<MediaItem>()
+        for (item in scRes) {
+            val u = item.sourceUrl
+            if (!u.isNullOrBlank() && seen.add(u)) scCands.add(item)
+        }
+        ytCands.sortByDescending { scoreCandidate(it, title, artist, expectedDurMs) }
+        scCands.sortByDescending { scoreCandidate(it, title, artist, expectedDurMs) }
+
+        val badWasYt = !badUrl.isNullOrBlank() && ("youtube" in badUrl.lowercase() || "youtu.be" in badUrl.lowercase())
         val out = mutableListOf<MediaItem>()
-        for (lst in lists) {
-            for (item in lst) {
-                val u = item.sourceUrl
-                if (!u.isNullOrBlank() && seen.add(u)) {
-                    out.add(item)
-                }
+        val maxN = maxOf(ytCands.size, scCands.size)
+        for (i in 0 until maxN) {
+            if (badWasYt) {
+                scCands.getOrNull(i)?.let { out.add(it) }
+                ytCands.getOrNull(i)?.let { out.add(it) }
+            } else {
+                ytCands.getOrNull(i)?.let { out.add(it) }
+                scCands.getOrNull(i)?.let { out.add(it) }
             }
         }
-        out.sortByDescending { scoreCandidate(it, title, artist, expectedDurMs) }
         return out
     }
 
@@ -976,14 +998,14 @@ class AmorikMedia(
         track: JSONObject,
         badUrl: String?,
         dataSaver: Boolean
-    ): RemoteStreamInfo? {
+    ): StreamTarget? {
         val title = track.optString("title", "")
         val artist = track.optString("artist", "")
         val expectedDur = track.optLong("duration_ms", 0L)
         val candidates = collectFallbackCandidates(title, artist, expectedDur, badUrl)
         for (alt in candidates.take(6)) {
             val altUrl = alt.sourceUrl ?: continue
-            val extracted = runCatching { extractBestAudioRemote(altUrl, alt.platform, dataSaver) }.getOrNull()
+            val extracted = runCatching { extractAudioTarget(altUrl, alt.platform, dataSaver) }.getOrNull()
                 ?: continue
             val covFile = if (track.isNull("cover_file") && !dataSaver && !alt.thumbnail.isNullOrBlank()) {
                 downloadCoverHashed(alt.thumbnail)
@@ -1009,9 +1031,16 @@ class AmorikMedia(
         return null
     }
 
+    private fun isStreamableUrl(url: String?): Boolean {
+        val clean = url?.trim().orEmpty()
+        if (!clean.startsWith("http")) return false
+        val low = clean.lowercase()
+        return "music.yandex." !in low && "open.spotify." !in low
+    }
+
     private fun ensureTrackSourceUrl(track: JSONObject): String {
         val existing = if (track.isNull("source_url")) "" else track.optString("source_url", "")
-        if (existing.startsWith("http")) return existing
+        if (isStreamableUrl(existing)) return existing
 
         val tid = track.getLong("id")
         val title = track.optString("title", "")
@@ -1048,9 +1077,9 @@ class AmorikMedia(
             "youtube.com" in low || "youtu.be" in low -> "youtube"
             else -> "web"
         }
-        val info = extractBestAudioRemote(url, plat, dataSaver)
-        streamCache[key] = info
-        return StreamTarget.Remote(info)
+        val target = extractAudioTarget(url, plat, dataSaver)
+        if (target is StreamTarget.Remote) streamCache[key] = target.info
+        return target
     }
 
     fun getExternalVideoInfo(url: String, force: Boolean, dataSaver: Boolean): JSONObject {
@@ -1159,7 +1188,39 @@ class AmorikMedia(
         return score
     }
 
-    private fun extractBestAudioRemote(sourceUrl: String, platform: String, dataSaver: Boolean): RemoteStreamInfo {
+    private fun streamHeadersForUrl(streamUrl: String): Map<String, String> {
+        val low = streamUrl.lowercase()
+        return when {
+            "c=ios" in low -> mapOf("User-Agent" to "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)")
+            "c=android" in low -> mapOf("User-Agent" to "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip")
+            else -> mapOf("User-Agent" to OkHttpDownloader.USER_AGENT)
+        }
+    }
+
+    private fun remuxHlsToPreview(hlsUrl: String, cacheKeySource: String): StreamTarget.LocalFile {
+        settings.previewDir.mkdirs()
+        val dest = File(settings.previewDir, "prev_${sha16(cacheKeySource)}.m4a")
+        if (dest.isFile && dest.length() > 2048) {
+            return StreamTarget.LocalFile(dest, "audio/mp4")
+        }
+        val tmp = File(settings.previewDir, "prev_${sha16(cacheKeySource)}.part.m4a")
+        tmp.delete()
+        val session = FFmpegKit.executeWithArguments(
+            arrayOf("-y", "-i", hlsUrl, "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp.absolutePath)
+        )
+        if (ReturnCode.isSuccess(session.returnCode) && tmp.isFile && tmp.length() > 2048) {
+            dest.delete()
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            return StreamTarget.LocalFile(dest, "audio/mp4")
+        }
+        tmp.delete()
+        throw IllegalStateException("Не удалось преобразовать HLS-поток")
+    }
+
+    private fun extractAudioTarget(sourceUrl: String, platform: String, dataSaver: Boolean): StreamTarget {
         val pathLow = runCatching { URI(sourceUrl).path.lowercase() }.getOrDefault(sourceUrl.lowercase())
         val directMime = when {
             pathLow.endsWith(".mp3") -> "audio/mpeg"
@@ -1171,11 +1232,13 @@ class AmorikMedia(
             else -> null
         }
         if (directMime != null) {
-            return RemoteStreamInfo(
-                url = sourceUrl,
-                mime = directMime,
-                headers = mapOf("User-Agent" to OkHttpDownloader.USER_AGENT),
-                expiresAtMs = System.currentTimeMillis() + 2 * 60 * 60_000L
+            return StreamTarget.Remote(
+                RemoteStreamInfo(
+                    url = sourceUrl,
+                    mime = directMime,
+                    headers = mapOf("User-Agent" to OkHttpDownloader.USER_AGENT),
+                    expiresAtMs = System.currentTimeMillis() + 2 * 60 * 60_000L
+                )
             )
         }
         val svc = runCatching { NewPipe.getServiceByUrl(sourceUrl) }.getOrNull() ?: when {
@@ -1185,11 +1248,16 @@ class AmorikMedia(
         }
         val ex = svc.getStreamExtractor(sourceUrl)
         ex.fetchPage()
-        val audioStreams: List<AudioStream> = ex.audioStreams ?: emptyList()
+        val audioStreams: List<AudioStream> = (ex.audioStreams ?: emptyList())
+            .filter { it.isUrl && !it.content.isNullOrBlank() }
         if (audioStreams.isEmpty()) throw IllegalStateException("Аудиопоток не найден")
 
-        val compatible = audioStreams.filter { it.format == MediaFormat.M4A || it.format == MediaFormat.WEBMA_OPUS || it.format == MediaFormat.MP3 }
-            .ifEmpty { audioStreams }
+        val progressive = audioStreams.filter {
+            it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && ".m3u8" !in it.content.lowercase()
+        }
+        val pool = progressive.ifEmpty { audioStreams }
+        val compatible = pool.filter { it.format == MediaFormat.M4A || it.format == MediaFormat.WEBMA_OPUS || it.format == MediaFormat.MP3 }
+            .ifEmpty { pool }
 
         val picked = if (dataSaver) {
             compatible.minByOrNull { it.averageBitrate.takeIf { b -> b > 0 } ?: 128 }
@@ -1199,17 +1267,23 @@ class AmorikMedia(
             }
         } ?: compatible.first()
 
+        if (picked.deliveryMethod == DeliveryMethod.HLS || ".m3u8" in picked.content.lowercase()) {
+            return remuxHlsToPreview(picked.content, sourceUrl)
+        }
+
         val mime = when (picked.format) {
             MediaFormat.M4A -> "audio/mp4"
             MediaFormat.MP3 -> "audio/mpeg"
             MediaFormat.WEBMA_OPUS, MediaFormat.WEBMA -> "audio/webm"
             else -> "audio/mp4"
         }
-        return RemoteStreamInfo(
-            url = picked.content,
-            mime = mime,
-            headers = mapOf("User-Agent" to OkHttpDownloader.USER_AGENT),
-            expiresAtMs = System.currentTimeMillis() + 15 * 60_000L
+        return StreamTarget.Remote(
+            RemoteStreamInfo(
+                url = picked.content,
+                mime = mime,
+                headers = streamHeadersForUrl(picked.content),
+                expiresAtMs = System.currentTimeMillis() + 15 * 60_000L
+            )
         )
     }
 
@@ -1304,15 +1378,24 @@ class AmorikMedia(
         ds: Boolean,
         targetFmt: String = "mp3"
     ): JSONObject {
-        val remote = extractBestAudioRemote(srcUrl, srcType, ds)
-        val rawExt = when {
-            "flac" in remote.mime -> "flac"
-            "webm" in remote.mime -> "webm"
-            "mpeg" in remote.mime -> "mp3"
-            else -> "m4a"
+        val target = extractAudioTarget(srcUrl, srcType, ds)
+        val rawExt: String
+        val rawFile: File
+        if (target is StreamTarget.LocalFile) {
+            rawExt = target.file.extension.ifEmpty { "m4a" }.lowercase()
+            rawFile = File(settings.audioDir, "tr_${trackId}_raw.$rawExt")
+            target.file.copyTo(rawFile, overwrite = true)
+        } else {
+            val remote = (target as StreamTarget.Remote).info
+            rawExt = when {
+                "flac" in remote.mime -> "flac"
+                "webm" in remote.mime -> "webm"
+                "mpeg" in remote.mime -> "mp3"
+                else -> "m4a"
+            }
+            rawFile = File(settings.audioDir, "tr_${trackId}_raw.$rawExt")
+            downloadStreamToFile(remote, rawFile)
         }
-        val rawFile = File(settings.audioDir, "tr_${trackId}_raw.$rawExt")
-        downloadStreamToFile(remote, rawFile)
         val finalFile = if (targetFmt != "original" && rawExt != targetFmt) {
             val dest = File(settings.audioDir, "tr_$trackId.$targetFmt")
             if (transcodeAudioWithFfmpeg(rawFile, dest, targetFmt, cur)) {
@@ -1635,9 +1718,13 @@ class AmorikMedia(
         val fname = "prev_${sha16(url)}.m4a"
         val dest = File(settings.previewDir, fname)
         if (dest.isFile && dest.length() > 2048) return dest to "audio/mp4"
-        val remote = extractBestAudioRemote(url, if ("soundcloud" in url) "soundcloud" else "youtube", true)
-        downloadStreamToFile(remote, dest)
-        return dest to remote.mime
+        return when (val target = extractAudioTarget(url, if ("soundcloud" in url) "soundcloud" else "youtube", true)) {
+            is StreamTarget.LocalFile -> target.file to target.mime
+            is StreamTarget.Remote -> {
+                downloadStreamToFile(target.info, dest)
+                dest to target.info.mime
+            }
+        }
     }
 
     fun parseImportText(text: String): List<Triple<String, String, Long>> {
@@ -1886,7 +1973,7 @@ class AmorikMedia(
             if (art.isBlank() || cleanTitle.isBlank()) continue
             val lovhUrl = "https://api.lyrics.ovh/v1/${encPath(art)}/${encPath(cleanTitle)}"
             val txt = runCatching {
-                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.5").build()
+                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.6").build()
                 http.newCall(req).execute().use { r ->
                     if (!r.isSuccessful) null
                     else JSONObject(r.body?.string() ?: "{}").optString("lyrics", "").trim().takeIf { it.isNotEmpty() }
@@ -1924,7 +2011,7 @@ class AmorikMedia(
         var url = "https://lrclib.net/api/get?track_name=${encParam(title)}&artist_name=${encParam(artist)}"
         if (durationMs > 0) url += "&duration=${maxOf(1L, durationMs / 1000L)}"
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.5").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.6").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) null else lrclibJsonToResult(JSONObject(r.body?.string() ?: "{}"))
             }
@@ -1933,7 +2020,7 @@ class AmorikMedia(
 
     private fun fetchLrclibSearch(url: String, wantTitle: String, wantArtist: String, durationMs: Long): JSONObject? {
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.5").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.6").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null
                 val arr = JSONArray(r.body?.string() ?: "[]")

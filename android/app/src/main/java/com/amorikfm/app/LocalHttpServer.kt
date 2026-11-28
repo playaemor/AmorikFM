@@ -202,7 +202,7 @@ class LocalHttpServer(
                         JSONObject()
                             .put("ok", true)
                             .put("app", "AmorikFM")
-                            .put("version", "2.1.5")
+                            .put("version", "2.1.6")
                             .put("ytdlp", true)
                             .put("ffmpeg", true)
                             .put("track_count", tracks.length())
@@ -493,7 +493,8 @@ class LocalHttpServer(
                         req.headers["range"],
                         resolveFn = { media.resolveTrackAudioStream(id, autoDl, ds, forceRecover) },
                         invalidateFn = { media.invalidateAudioCache(id, null, ds) },
-                        recoverFn = { media.resolveTrackAudioStream(id, autoDl, ds, true) }
+                        recoverFn = { media.resolveTrackAudioStream(id, autoDl, ds, true) },
+                        headOnly = (req.method == "HEAD")
                     )
                 }
 
@@ -1050,7 +1051,7 @@ class LocalHttpServer(
 
     private fun triggerBgDrivePush() {}
 
-    private fun streamTarget(out: OutputStream, rangeHeader: String?, target: StreamTarget) {
+    private fun streamTarget(out: OutputStream, rangeHeader: String?, target: StreamTarget, headOnly: Boolean = false) {
         when (target) {
             is StreamTarget.LocalFile -> {
                 val f = target.file
@@ -1058,7 +1059,7 @@ class LocalHttpServer(
                 val range = parseRange(rangeHeader, size)
                 if (range != null) {
                     val (start, end) = range
-                    val len = (end - start + 1).toInt()
+                    val len = (end - start + 1).toLong()
                     val hdr = buildString {
                         append("HTTP/1.1 206 Partial Content\r\n")
                         append("Content-Type: ${target.mime}\r\n")
@@ -1068,12 +1069,13 @@ class LocalHttpServer(
                         append("Connection: close\r\n\r\n")
                     }
                     out.write(hdr.toByteArray(Charsets.US_ASCII))
+                    if (headOnly) return
                     RandomAccessFile(f, "r").use { raf ->
                         raf.seek(start)
                         val buf = ByteArray(16384)
                         var rem = len
-                        while (rem > 0) {
-                            val n = raf.read(buf, 0, minOf(buf.size, rem))
+                        while (rem > 0L) {
+                            val n = raf.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
                             if (n <= 0) break
                             out.write(buf, 0, n)
                             rem -= n
@@ -1088,13 +1090,14 @@ class LocalHttpServer(
                         append("Connection: close\r\n\r\n")
                     }
                     out.write(hdr.toByteArray(Charsets.US_ASCII))
+                    if (headOnly) return
                     f.inputStream().use { inp -> inp.copyTo(out, 16384) }
                 }
             }
 
             is StreamTarget.Remote -> {
                 executeRemoteStream(target, rangeHeader).use { resp ->
-                    writeRemoteResponse(resp, target.info.mime, out)
+                    writeRemoteResponse(resp, target.info.mime, out, headOnly)
                 }
             }
         }
@@ -1105,11 +1108,12 @@ class LocalHttpServer(
         rangeHeader: String?,
         resolveFn: () -> StreamTarget,
         invalidateFn: () -> Unit,
-        recoverFn: (() -> StreamTarget)? = null
+        recoverFn: (() -> StreamTarget)? = null,
+        headOnly: Boolean = false
     ) {
         val first = resolveFn()
         if (first is StreamTarget.LocalFile) {
-            streamTarget(out, rangeHeader, first)
+            streamTarget(out, rangeHeader, first, headOnly)
             return
         }
         val t1 = first as StreamTarget.Remote
@@ -1119,7 +1123,7 @@ class LocalHttpServer(
             invalidateFn()
             val second = resolveFn()
             if (second is StreamTarget.LocalFile) {
-                streamTarget(out, rangeHeader, second)
+                streamTarget(out, rangeHeader, second, headOnly)
                 return
             }
             val t2 = second as StreamTarget.Remote
@@ -1128,23 +1132,23 @@ class LocalHttpServer(
                 runCatching { resp2?.close() }
                 val recovered = recoverFn()
                 if (recovered is StreamTarget.LocalFile) {
-                    streamTarget(out, rangeHeader, recovered)
+                    streamTarget(out, rangeHeader, recovered, headOnly)
                     return
                 }
                 val t3 = recovered as StreamTarget.Remote
                 executeRemoteStream(t3, rangeHeader).use { resp3 ->
-                    writeRemoteResponse(resp3, t3.info.mime, out)
+                    writeRemoteResponse(resp3, t3.info.mime, out, headOnly)
                 }
                 return
             }
             if (resp2 != null) {
-                resp2.use { r -> writeRemoteResponse(r, t2.info.mime, out) }
+                resp2.use { r -> writeRemoteResponse(r, t2.info.mime, out, headOnly) }
             } else {
-                executeRemoteStream(t2, rangeHeader).use { r -> writeRemoteResponse(r, t2.info.mime, out) }
+                executeRemoteStream(t2, rangeHeader).use { r -> writeRemoteResponse(r, t2.info.mime, out, headOnly) }
             }
             return
         }
-        resp1.use { r -> writeRemoteResponse(r, t1.info.mime, out) }
+        resp1.use { r -> writeRemoteResponse(r, t1.info.mime, out, headOnly) }
     }
 
     private fun executeRemoteStream(target: StreamTarget.Remote, rangeHeader: String?): okhttp3.Response {
@@ -1170,7 +1174,7 @@ class LocalHttpServer(
         return resp
     }
 
-    private fun writeRemoteResponse(resp: okhttp3.Response, mime: String, out: OutputStream) {
+    private fun writeRemoteResponse(resp: okhttp3.Response, mime: String, out: OutputStream, headOnly: Boolean = false) {
         val status = if (resp.code == 206) "206 Partial Content" else if (resp.isSuccessful) "200 OK" else "${resp.code} Error"
         val hdr = buildString {
             append("HTTP/1.1 $status\r\n")
@@ -1182,6 +1186,7 @@ class LocalHttpServer(
             append("Connection: close\r\n\r\n")
         }
         out.write(hdr.toByteArray(Charsets.US_ASCII))
+        if (headOnly) return
         resp.body?.byteStream()?.use { inp -> inp.copyTo(out, 16384) }
     }
 
@@ -1200,7 +1205,7 @@ class LocalHttpServer(
     }
 
     private fun checkGithubUpdate(): JSONObject {
-        val curVer = "2.1.5"
+        val curVer = "2.1.6"
         val client = OkHttpDownloader.getInstance().client
         runCatching {
             val req = Request.Builder()
@@ -1269,7 +1274,7 @@ class LocalHttpServer(
         val dlClient = OkHttpDownloader.getInstance().client.newBuilder()
             .readTimeout(180, TimeUnit.SECONDS)
             .build()
-        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.5").build()
+        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.6").build()
         dlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Ошибка скачивания APK (HTTP ${resp.code})")
             resp.body?.byteStream()?.use { inp ->

@@ -134,6 +134,7 @@ pub struct MediaService {
     pub stream_http: Client,
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     stream_cache: Arc<Mutex<HashMap<String, RemoteStreamInfo>>>,
+    failed_clients: Arc<Mutex<HashSet<String>>>,
 }
 
 impl MediaService {
@@ -156,6 +157,7 @@ impl MediaService {
             stream_http,
             locks: Arc::new(Mutex::new(HashMap::new())),
             stream_cache: Arc::new(Mutex::new(HashMap::new())),
+            failed_clients: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -1505,7 +1507,7 @@ impl MediaService {
         }
 
         let mut source_url = track.source_url.clone();
-        if source_url.as_deref().unwrap_or("").is_empty() {
+        if !is_streamable_source_url(source_url.as_deref().unwrap_or("")) {
             let matched = self
                 .resolve_best_match(&track.artist, &track.title, track.duration_ms)
                 .await?
@@ -1719,21 +1721,46 @@ impl MediaService {
         source_url: &str,
         timeout_secs: u64,
     ) -> Result<String, AppError> {
-        let first = self.run_ytdlp(base_args, timeout_secs).await;
-        if first.is_ok() || !is_youtube_url(source_url) {
-            return first;
-        }
-        for client_arg in [
-            "youtube:player_client=tv,web_embedded",
-            "youtube:player_client=android_vr,ios",
-        ] {
-            let mut args = vec!["--extractor-args".to_string(), client_arg.to_string()];
-            args.extend_from_slice(base_args);
-            if let Ok(res) = self.run_ytdlp(&args, timeout_secs).await {
-                return Ok(res);
+        self.run_ytdlp_with_clients_opt(base_args, source_url, timeout_secs, false)
+            .await
+    }
+
+    async fn run_ytdlp_with_clients_opt(
+        &self,
+        base_args: &[String],
+        source_url: &str,
+        timeout_secs: u64,
+        prefer_alt: bool,
+    ) -> Result<String, AppError> {
+        let mut last_err: Option<AppError> = None;
+        if !prefer_alt {
+            match self.run_ytdlp(base_args, timeout_secs).await {
+                Ok(ok) => return Ok(ok),
+                Err(e) => {
+                    if !is_youtube_url(source_url) {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
             }
         }
-        first
+        if is_youtube_url(source_url) {
+            let mut args = vec![
+                "--extractor-args".to_string(),
+                "youtube:player_client=android_vr,tv,web_embedded,ios".to_string(),
+            ];
+            args.extend_from_slice(base_args);
+            match self.run_ytdlp(&args, timeout_secs).await {
+                Ok(res) => return Ok(res),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if prefer_alt {
+            if let Ok(ok) = self.run_ytdlp(base_args, timeout_secs).await {
+                return Ok(ok);
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AppError::bad_gateway("Не удалось получить поток")))
     }
 
     /// Extract direct CDN stream (or preview file for HLS) for any external track URL.
@@ -1772,6 +1799,11 @@ impl MediaService {
             }
         }
 
+        let prefer_alt = {
+            let mut fc = self.failed_clients.lock().await;
+            fc.remove(&cache_key)
+        };
+
         let fmt = if data_saver {
             "bestaudio[abr<=128][protocol^=http]/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio"
         } else {
@@ -1779,7 +1811,7 @@ impl MediaService {
         };
 
         let raw = self
-            .run_ytdlp_with_clients(
+            .run_ytdlp_with_clients_opt(
                 &[
                     "--dump-single-json".to_string(),
                     "--no-playlist".to_string(),
@@ -1788,7 +1820,8 @@ impl MediaService {
                     source_url.to_string(),
                 ],
                 source_url,
-                45,
+                25,
+                prefer_alt,
             )
             .await?;
         let meta: Value = serde_json::from_str(&raw)?;
@@ -1994,7 +2027,7 @@ impl MediaService {
             return Ok(StreamTarget::File(p, mime));
         }
 
-        if force_recover || track.source_url.as_deref().unwrap_or("").is_empty() {
+        if force_recover || !is_streamable_source_url(track.source_url.as_deref().unwrap_or("")) {
             let bad = if force_recover { track.source_url.as_deref() } else { None };
             if let Some((matched, target)) = self
                 .resolve_working_fallback(track_id, &track, bad, data_saver)
@@ -2092,23 +2125,45 @@ impl MediaService {
         if let Some(b) = bad_url {
             seen.insert(b.to_string());
         }
-        let mut all = Vec::new();
+        let mut yt_cands = Vec::new();
+        let mut sc_cands = Vec::new();
         for res in [yt1, yt2, sc1] {
             if let Ok(list) = res {
                 for item in list {
                     if let Some(ref u) = item.source_url {
                         if seen.insert(u.clone()) {
-                            all.push(item);
+                            if item.platform == "soundcloud" {
+                                sc_cands.push(item);
+                            } else {
+                                yt_cands.push(item);
+                            }
                         }
                     }
                 }
             }
         }
-        all.sort_by(|a, b| {
+        yt_cands.sort_by(|a, b| {
             score_candidate(artist, title, expected_ms, b)
                 .total_cmp(&score_candidate(artist, title, expected_ms, a))
         });
-        all
+        sc_cands.sort_by(|a, b| {
+            score_candidate(artist, title, expected_ms, b)
+                .total_cmp(&score_candidate(artist, title, expected_ms, a))
+        });
+
+        let bad_was_yt = bad_url.map(is_youtube_url).unwrap_or(false);
+        let mut out = Vec::with_capacity(yt_cands.len() + sc_cands.len());
+        let max_n = yt_cands.len().max(sc_cands.len());
+        for i in 0..max_n {
+            if bad_was_yt {
+                if let Some(s) = sc_cands.get(i) { out.push(s.clone()); }
+                if let Some(y) = yt_cands.get(i) { out.push(y.clone()); }
+            } else {
+                if let Some(y) = yt_cands.get(i) { out.push(y.clone()); }
+                if let Some(s) = sc_cands.get(i) { out.push(s.clone()); }
+            }
+        }
+        out
     }
 
     fn remove_track_video_files(&self, track_id: i64) {
@@ -2136,8 +2191,15 @@ impl MediaService {
     }
 
     pub async fn invalidate_cached_remote(&self, key: &str) {
-        let mut guard = self.stream_cache.lock().await;
-        guard.remove(key);
+        {
+            let mut guard = self.stream_cache.lock().await;
+            guard.remove(key);
+        }
+        let mut fc = self.failed_clients.lock().await;
+        if fc.len() > 200 {
+            fc.clear();
+        }
+        fc.insert(key.to_string());
     }
 
     pub async fn ensure_preview_audio(&self, source_url: &str) -> Result<(PathBuf, String), AppError> {
@@ -2153,7 +2215,7 @@ impl MediaService {
         }
 
         let out_tpl = self.paths.preview_dir.join(format!("{stem}.%(ext)s"));
-        self.run_ytdlp(
+        self.run_ytdlp_with_clients(
             &[
                 "--no-playlist".to_string(),
                 "-f".to_string(),
@@ -2162,6 +2224,7 @@ impl MediaService {
                 out_tpl.to_string_lossy().to_string(),
                 source_url.to_string(),
             ],
+            source_url,
             480,
         )
         .await?;
@@ -2758,6 +2821,15 @@ fn yandex_track_to_entry(t: &Value) -> Option<MediaEntry> {
 pub fn is_youtube_url(url: &str) -> bool {
     let low = url.to_lowercase();
     low.contains("youtube.com") || low.contains("youtu.be")
+}
+
+pub fn is_streamable_source_url(url: &str) -> bool {
+    let clean = url.trim();
+    if clean.is_empty() || !clean.starts_with("http") {
+        return false;
+    }
+    let low = clean.to_lowercase();
+    !low.contains("music.yandex.") && !low.contains("open.spotify.")
 }
 
 /// Parse Exportify CSV or plain `"Artist - Title"` lines for quick bulk import.

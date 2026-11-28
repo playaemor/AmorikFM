@@ -52,7 +52,7 @@ jobs:
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "2.1.5"
+          $ver = "2.1.6"
           if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $ver = $matches[1] }
           $root = (Get-Location).Path
           $lines = @(
@@ -137,16 +137,28 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Cache Android debug keystore
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: android-debug-keystore-v1
+      - name: Configure Android signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > android/amorikfm-release.jks
+            echo "AMORIK_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/amorikfm-release.jks" >> $GITHUB_ENV
+            echo "Loaded persistent Android release keystore from GitHub Secrets."
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not set; falling back to ephemeral debug keystore. Future updates may hit package conflict until secret is set."
+          fi
 
       - name: Build Android APK
+        shell: bash
+        env:
+          AMORIK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          AMORIK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          AMORIK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p ~/.android
-          if [ ! -f ~/.android/debug.keystore ]; then
+          if [ -z "$AMORIK_KEYSTORE_PATH" ] && [ ! -f ~/.android/debug.keystore ]; then
             keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
           gradle -p android assembleRelease --no-daemon

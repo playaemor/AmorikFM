@@ -3,7 +3,10 @@ use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use spotik_core::config::{AppPaths, AppSettings};
 use spotik_core::db::BulkTrackInsert;
-use spotik_core::media::{classify_url, parse_import_text, sanitize_track_filename, score_candidate, MediaEntry};
+use spotik_core::media::{
+    classify_url, is_streamable_source_url, parse_import_text, sanitize_track_filename,
+    score_candidate, MediaEntry,
+};
 use spotik_core::{build_router, AppState};
 use std::fs;
 use tempfile::TempDir;
@@ -480,6 +483,12 @@ async fn test_v215_settings_compat_playlist_count_lyrics_and_scoring() {
         ..studio.clone()
     };
     assert!(score_candidate("Miyagi", "Kosandra", 3_600_000, &hour_mix) > 0.0);
+
+    // Non-streamable reference URLs (Yandex/Spotify catalog pages) must resolve to real audio streams
+    assert!(!is_streamable_source_url("https://music.yandex.ru/track/123456"));
+    assert!(!is_streamable_source_url("https://open.spotify.com/track/abc123"));
+    assert!(is_streamable_source_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+    assert!(is_streamable_source_url("https://soundcloud.com/artist/track"));
 
     // 4. Isolated app: settings PUT, playlist remove & delete track count updates, source canonicalization & lyrics
     let (_dir, app) = setup_isolated_app();
