@@ -52,7 +52,7 @@ jobs:
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "2.1.10"
+          $ver = "2.1.11"
           if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $ver = $matches[1] }
           $root = (Get-Location).Path
           $lines = @(
@@ -166,6 +166,13 @@ jobs:
           fi
           gradle -p android assembleRelease --no-daemon
           cp android/app/build/outputs/apk/release/app-release.apk AmorikFM.apk
+          APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          CERTS=$("$APKSIGNER" verify --print-certs AmorikFM.apk)
+          echo "$CERTS"
+          if [ -n "$AMORIK_KEYSTORE_PATH" ] && echo "$CERTS" | grep -q "CN=Android Debug"; then
+            echo "::error::Expected persistent release keystore, but APK was signed with Android Debug!"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
