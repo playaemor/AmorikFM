@@ -18,17 +18,32 @@ use crate::error::AppError;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const PENALTY_KEYWORDS: &[&str] = &[
+const PENALTY_PHRASES: &[&str] = &[
+    "sped up",
+    "speed up",
+    "1 hour",
+    "10 hours",
+    "bass boosted",
+    "live at",
+    "live @",
+    "tiny desk",
+    "colors show",
+    "без слов",
+    "no vocals",
+    "without vocals",
+    "off vocal",
+    "backing track",
+    "type beat",
+    "живой звук",
+];
+
+const PENALTY_WORDS: &[&str] = &[
     "slowed",
     "reverb",
     "nightcore",
-    "sped up",
-    "speed up",
     "8d",
     "karaoke",
     "reaction",
-    "1 hour",
-    "10 hours",
     "loop",
     "cover",
     "remix",
@@ -38,12 +53,26 @@ const PENALTY_KEYWORDS: &[&str] = &[
     "piano",
     "guitar",
     "tutorial",
-    "bass boosted",
     "minus",
     "минус",
+    "минусовка",
     "караоке",
     "реакция",
     "кавер",
+    "ремикс",
+    "лайв",
+    "концерт",
+    "concert",
+    "выступление",
+    "festival",
+    "фестиваль",
+    "unplugged",
+    "session",
+    "инструментал",
+    "акустика",
+    "acapella",
+    "акапелла",
+    "акапела",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +131,7 @@ pub struct MediaService {
     paths: AppPaths,
     db: Database,
     pub http: Client,
+    pub stream_http: Client,
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     stream_cache: Arc<Mutex<HashMap<String, RemoteStreamInfo>>>,
 }
@@ -113,10 +143,17 @@ impl MediaService {
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| Client::new());
+        let stream_http = Client::builder()
+            .user_agent(UA)
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .tcp_nodelay(true)
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
             paths,
             db,
             http,
+            stream_http,
             locks: Arc::new(Mutex::new(HashMap::new())),
             stream_cache: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -275,6 +312,15 @@ impl MediaService {
                 }
             }
         }
+        // Keep organic platform rank, pushing unrequested live/instrumental/karaoke variants below studio versions.
+        let clean_low = clean.to_lowercase();
+        let query_tokens = tokenize(&clean_low);
+        merged.sort_by_key(|entry| {
+            let ct = entry.source_title.to_lowercase();
+            let ct_tokens = tokenize(&ct);
+            let penalty = unwanted_variant_penalty(&ct, &ct_tokens, &clean_low, &query_tokens);
+            if penalty > 0.0 { 1i32 } else { 0i32 }
+        });
         Ok(merged)
     }
 
@@ -1281,7 +1327,7 @@ impl MediaService {
         let mut best: Option<MediaEntry> = None;
         let mut best_score = -9999.0f64;
 
-        if let Ok(candidates) = self.search_media(&yt_query, "youtube", 1, 4).await {
+        if let Ok(candidates) = self.search_media(&yt_query, "youtube", 1, 8).await {
             for cand in candidates {
                 let s = score_candidate(artist, title, expected_ms, &cand);
                 if s > best_score {
@@ -1296,7 +1342,7 @@ impl MediaService {
         }
 
         let sc_query = format!("{artist} {title}").trim().to_string();
-        if let Ok(sc_candidates) = self.search_media(&sc_query, "soundcloud", 1, 4).await {
+        if let Ok(sc_candidates) = self.search_media(&sc_query, "soundcloud", 1, 5).await {
             for cand in sc_candidates {
                 let s = score_candidate(artist, title, expected_ms, &cand);
                 if s > best_score {
@@ -1358,17 +1404,104 @@ impl MediaService {
     }
 
     pub async fn cache_track_audio(&self, track_id: i64) -> Result<TrackDto, AppError> {
+        let settings = self.paths.load_settings();
+        self.cache_track_audio_with_opts(
+            track_id,
+            Some(settings.download_format.as_str()),
+            settings.export_to_music,
+        )
+        .await
+    }
+
+    pub async fn cache_track_audio_with_opts(
+        &self,
+        track_id: i64,
+        format_override: Option<&str>,
+        export_music: bool,
+    ) -> Result<TrackDto, AppError> {
         self.paths.ensure_dirs()?;
         let lock = self.get_lock(&format!("track:{track_id}")).await;
         let _guard = lock.lock().await;
+
+        let target_fmt = match format_override.unwrap_or("mp3").to_lowercase().as_str() {
+            "flac" => "flac",
+            "original" => "original",
+            _ => "mp3",
+        };
 
         let track = self
             .db
             .get_track(track_id)
             .await?
             .ok_or_else(|| AppError::not_found("Трек не найден"))?;
-        if track.is_cached && track.audio_file.is_some() {
-            return Ok(track);
+
+        let stem = format!("tr_{track_id}");
+        let existing_cached = track
+            .audio_file
+            .as_deref()
+            .map(|f| self.paths.audio_dir.join(f))
+            .filter(|p| is_nonempty(p))
+            .or_else(|| find_existing_media(&self.paths.audio_dir, &stem));
+
+        if let Some(existing) = existing_cached {
+            let cur_ext = existing
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let final_path = if target_fmt != "original"
+                && cur_ext != target_fmt
+                && self.paths.ffmpeg_bin.is_file()
+            {
+                let converted = self.paths.audio_dir.join(format!("{stem}.{target_fmt}"));
+                let cov_path = track_cover_path(&self.paths, &track);
+                if self
+                    .transcode_audio_file(
+                        &existing,
+                        &converted,
+                        target_fmt,
+                        &track.title,
+                        &track.artist,
+                        cov_path.as_deref(),
+                    )
+                    .await
+                    .is_ok()
+                    && is_nonempty(&converted)
+                {
+                    if converted != existing {
+                        let _ = std::fs::remove_file(&existing);
+                    }
+                    converted
+                } else {
+                    let _ = std::fs::remove_file(&converted);
+                    existing
+                }
+            } else {
+                existing
+            };
+
+            let mime = mime_for_path(&final_path).to_string();
+            let fname = final_path.file_name().unwrap().to_string_lossy().to_string();
+            let updated = self
+                .db
+                .update_track_media(
+                    track_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(Some(fname)),
+                    Some(Some(mime)),
+                    None,
+                    None,
+                    None,
+                )
+                .await?
+                .ok_or_else(|| AppError::internal("Не удалось обновить трек"))?;
+            if export_music {
+                let _ = self.export_track_file_to_music(&updated, &final_path).await;
+            }
+            return Ok(updated);
         }
 
         let mut source_url = track.source_url.clone();
@@ -1406,67 +1539,36 @@ impl MediaService {
         }
 
         let url_str = source_url.ok_or_else(|| AppError::bad_gateway("Источник трека пуст"))?;
-        let stem = format!("tr_{track_id}");
-        if let Some(existing) = find_existing_media(&self.paths.audio_dir, &stem) {
-            let mime = mime_for_path(&existing).to_string();
-            let fname = existing.file_name().unwrap().to_string_lossy().to_string();
-            let updated = self
-                .db
-                .update_track_media(
-                    track_id,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(Some(fname)),
-                    Some(Some(mime)),
-                    None,
-                    None,
-                    None,
-                )
-                .await?;
-            return updated.ok_or_else(|| AppError::internal("Не удалось обновить трек"));
-        }
-
-        let (saved, new_duration) = match self
-            .download_audio_from_url(&stem, &url_str, track.duration_ms <= 0)
+        let raw_stem = format!("tr_{track_id}_raw");
+        let (raw_saved, new_duration) = match self
+            .download_audio_from_url(&raw_stem, &url_str, track.duration_ms <= 0)
             .await
         {
             Ok(res) => res,
             Err(first_err) => {
-                let alt_query = format!("{} - {}", track.artist, track.title)
-                    .trim()
-                    .trim_start_matches('-')
-                    .trim()
-                    .to_string();
-                let alt_opt = self
-                    .search_media(&alt_query, "youtube", 1, 6)
-                    .await
-                    .ok()
-                    .and_then(|cands| {
-                        cands
-                            .into_iter()
-                            .filter(|c| c.source_url.as_deref() != Some(url_str.as_str()))
-                            .max_by(|a, b| {
-                                score_candidate(&track.artist, &track.title, track.duration_ms, a)
-                                    .total_cmp(&score_candidate(
-                                        &track.artist,
-                                        &track.title,
-                                        track.duration_ms,
-                                        b,
-                                    ))
-                            })
-                    });
-                let Some(alt) = alt_opt else {
+                let candidates = self
+                    .collect_fallback_candidates(&track.artist, &track.title, track.duration_ms, Some(url_str.as_str()))
+                    .await;
+                let mut recovered: Option<(MediaEntry, PathBuf, Option<i64>)> = None;
+                for alt in candidates {
+                    let Some(ref alt_url) = alt.source_url else {
+                        continue;
+                    };
+                    if let Ok((p, dur)) = self
+                        .download_audio_from_url(&raw_stem, alt_url, track.duration_ms <= 0)
+                        .await
+                    {
+                        recovered = Some((alt, p, dur));
+                        break;
+                    }
+                }
+                let Some((alt, p, dur)) = recovered else {
                     return Err(first_err);
                 };
-                let Some(alt_url) = alt.source_url.clone() else {
-                    return Err(first_err);
-                };
-                let res = self
-                    .download_audio_from_url(&stem, &alt_url, track.duration_ms <= 0)
-                    .await
-                    .map_err(|_| first_err)?;
+                let alt_url = alt.source_url.clone().unwrap_or_default();
+                if alt.platform != "youtube" {
+                    self.remove_track_video_files(track_id);
+                }
                 let cover_name = if track.cover_url.is_none() {
                     self.download_cover_hashed(alt.thumbnail.as_deref()).await
                 } else {
@@ -1482,8 +1584,8 @@ impl MediaService {
                         cover_name,
                         None,
                         None,
-                        None,
-                        None,
+                        if alt.platform != "youtube" { Some(None) } else { None },
+                        if alt.platform != "youtube" { Some(None) } else { None },
                         if track.duration_ms <= 0 && alt.duration_ms > 0 {
                             Some(alt.duration_ms)
                         } else {
@@ -1492,8 +1594,48 @@ impl MediaService {
                     )
                     .await;
                 let _ = self.db.set_track_source_type(track_id, alt.platform).await;
-                res
+                (p, dur)
             }
+        };
+
+        let refreshed_track = self.db.get_track(track_id).await?.unwrap_or(track);
+        let raw_ext = raw_saved
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("m4a")
+            .to_lowercase();
+
+        let saved = if target_fmt != "original" && self.paths.ffmpeg_bin.is_file() && raw_ext != target_fmt {
+            let final_dest = self.paths.audio_dir.join(format!("{stem}.{target_fmt}"));
+            let cov_path = track_cover_path(&self.paths, &refreshed_track);
+            match self
+                .transcode_audio_file(
+                    &raw_saved,
+                    &final_dest,
+                    target_fmt,
+                    &refreshed_track.title,
+                    &refreshed_track.artist,
+                    cov_path.as_deref(),
+                )
+                .await
+            {
+                Ok(()) if is_nonempty(&final_dest) => {
+                    let _ = std::fs::remove_file(&raw_saved);
+                    final_dest
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&final_dest);
+                    let fallback_dest = self.paths.audio_dir.join(format!("{stem}.{raw_ext}"));
+                    let _ = std::fs::rename(&raw_saved, &fallback_dest);
+                    fallback_dest
+                }
+            }
+        } else {
+            let final_dest = self.paths.audio_dir.join(format!("{stem}.{raw_ext}"));
+            if raw_saved != final_dest {
+                let _ = std::fs::rename(&raw_saved, &final_dest);
+            }
+            final_dest
         };
 
         let fname = saved.file_name().unwrap().to_string_lossy().to_string();
@@ -1513,8 +1655,13 @@ impl MediaService {
                 None,
                 new_duration,
             )
-            .await?;
-        updated.ok_or_else(|| AppError::internal("Трек исчез после сохранения"))
+            .await?
+            .ok_or_else(|| AppError::internal("Трек исчез после сохранения"))?;
+
+        if export_music {
+            let _ = self.export_track_file_to_music(&updated, &saved).await;
+        }
+        Ok(updated)
     }
 
     async fn download_audio_from_url(
@@ -1534,7 +1681,7 @@ impl MediaService {
 
         let out_tpl = self.paths.audio_dir.join(format!("{stem}.%(ext)s"));
         let raw = self
-            .run_ytdlp(
+            .run_ytdlp_with_clients(
                 &[
                     "--no-playlist".to_string(),
                     "-N".to_string(),
@@ -1546,7 +1693,8 @@ impl MediaService {
                     "--print-json".to_string(),
                     url_str.to_string(),
                 ],
-                180,
+                url_str,
+                900,
             )
             .await?;
 
@@ -1563,6 +1711,29 @@ impl MediaService {
             }
         }
         Ok((saved, dur))
+    }
+
+    async fn run_ytdlp_with_clients(
+        &self,
+        base_args: &[String],
+        source_url: &str,
+        timeout_secs: u64,
+    ) -> Result<String, AppError> {
+        let first = self.run_ytdlp(base_args, timeout_secs).await;
+        if first.is_ok() || !is_youtube_url(source_url) {
+            return first;
+        }
+        for client_arg in [
+            "youtube:player_client=tv,web_embedded",
+            "youtube:player_client=android_vr,ios",
+        ] {
+            let mut args = vec!["--extractor-args".to_string(), client_arg.to_string()];
+            args.extend_from_slice(base_args);
+            if let Ok(res) = self.run_ytdlp(&args, timeout_secs).await {
+                return Ok(res);
+            }
+        }
+        first
     }
 
     /// Extract direct CDN stream (or preview file for HLS) for any external track URL.
@@ -1608,7 +1779,7 @@ impl MediaService {
         };
 
         let raw = self
-            .run_ytdlp(
+            .run_ytdlp_with_clients(
                 &[
                     "--dump-single-json".to_string(),
                     "--no-playlist".to_string(),
@@ -1616,6 +1787,7 @@ impl MediaService {
                     fmt.to_string(),
                     source_url.to_string(),
                 ],
+                source_url,
                 45,
             )
             .await?;
@@ -1651,7 +1823,8 @@ impl MediaService {
     }
 
     async fn download_direct_fast(&self, info: &RemoteStreamInfo, dest_path: &Path) -> Result<(), AppError> {
-        let mut req = self.http.get(&info.url).header("Range", "bytes=0-65535");
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+        let mut req = self.stream_http.get(&info.url).header("Range", "bytes=0-65535");
         for (k, v) in &info.headers {
             req = req.header(k, v);
         }
@@ -1666,10 +1839,24 @@ impl MediaService {
             .and_then(|v| v.to_str().ok())
             .map(String::from);
         let status = first.status();
-        let first_bytes = first.bytes().await?;
-
         let tmp = dest_path.with_extension("part");
+
+        // Single streaming fallback without buffering entire file in RAM
+        if status.as_u16() == 200 {
+            let mut resp = first;
+            let file = tokio::fs::File::create(&tmp).await?;
+            let mut writer = tokio::io::BufWriter::new(file);
+            while let Some(chunk) = resp.chunk().await? {
+                writer.write_all(&chunk).await?;
+            }
+            writer.flush().await?;
+            drop(writer);
+            tokio::fs::rename(&tmp, dest_path).await?;
+            return Ok(());
+        }
+
         if status.as_u16() == 206 {
+            let first_bytes = first.bytes().await?;
             if let Some(total) = content_range
                 .as_deref()
                 .and_then(|cr| cr.split('/').nth(1))
@@ -1681,83 +1868,121 @@ impl MediaService {
                     tokio::fs::rename(&tmp, dest_path).await?;
                     return Ok(());
                 }
-                if total <= 20 * 1024 * 1024 {
-                    // Parallel 4-chunk Range fetch for full speed bypassing single-stream throttle
-                    let remaining_start = first_len;
-                    let remaining = total - remaining_start;
-                    let workers = 4u64;
-                    let chunk_sz = (remaining + workers - 1) / workers;
-                    let mut handles = Vec::new();
-                    for idx in 0..workers {
-                        let s = remaining_start + idx * chunk_sz;
-                        if s >= total {
-                            break;
-                        }
-                        let e = (s + chunk_sz - 1).min(total - 1);
-                        let client = self.http.clone();
-                        let url = info.url.clone();
-                        let hdrs = info.headers.clone();
-                        handles.push(tokio::spawn(async move {
+
+                // Chunked Range download (4 MB slices, up to 4 concurrent) supporting 1+ hour FLAC/MP3 mixes
+                let file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&tmp)
+                    .await?;
+                file.set_len(total).await?;
+                drop(file);
+
+                let file_arc = Arc::new(Mutex::new(
+                    tokio::fs::OpenOptions::new().write(true).open(&tmp).await?,
+                ));
+                let mut fguard = file_arc.lock().await;
+                fguard.seek(std::io::SeekFrom::Start(0)).await?;
+                fguard.write_all(&first_bytes).await?;
+                drop(fguard);
+
+                let chunk_sz: u64 = 4 * 1024 * 1024;
+                let sem = Arc::new(Semaphore::new(4));
+                let mut handles = Vec::new();
+                let mut offset = first_len;
+                while offset < total {
+                    let s = offset;
+                    let e = (s + chunk_sz - 1).min(total - 1);
+                    offset = e + 1;
+                    let sem_c = sem.clone();
+                    let client = self.stream_http.clone();
+                    let url = info.url.clone();
+                    let hdrs = info.headers.clone();
+                    let f_arc = file_arc.clone();
+                    handles.push(tokio::spawn(async move {
+                        let _permit = sem_c.acquire_owned().await.map_err(|x| AppError::internal(x.to_string()))?;
+                        let mut last_err = AppError::bad_gateway("Chunk failed");
+                        for attempt in 0..3 {
                             let mut r = client.get(&url).header("Range", format!("bytes={s}-{e}"));
                             for (k, v) in &hdrs {
                                 r = r.header(k, v);
                             }
-                            let resp = r.send().await?;
-                            if !resp.status().is_success() {
-                                return Err(AppError::bad_gateway(format!("Range HTTP {}", resp.status())));
+                            match r.send().await {
+                                Ok(resp) if resp.status().is_success() => {
+                                    match resp.bytes().await {
+                                        Ok(b) => {
+                                            let expected = (e - s + 1) as usize;
+                                            if b.len() >= expected || b.len() > 0 && attempt == 2 && b.len() as u64 == e - s + 1 {
+                                                let mut fg = f_arc.lock().await;
+                                                fg.seek(std::io::SeekFrom::Start(s)).await?;
+                                                fg.write_all(&b[..expected.min(b.len())]).await?;
+                                                return Ok::<(), AppError>(());
+                                            }
+                                            last_err = AppError::bad_gateway("Short Range chunk");
+                                        }
+                                        Err(er) => last_err = er.into(),
+                                    }
+                                }
+                                Ok(resp) => last_err = AppError::bad_gateway(format!("Range HTTP {}", resp.status())),
+                                Err(er) => last_err = er.into(),
                             }
-                            let b = resp.bytes().await?;
-                            Ok::<Vec<u8>, AppError>(b.to_vec())
-                        }));
-                    }
-                    let mut full = Vec::with_capacity(total as usize);
-                    full.extend_from_slice(&first_bytes);
-                    for h in handles {
-                        let part = h.await.map_err(|e| AppError::internal(e.to_string()))??;
-                        full.extend_from_slice(&part);
-                    }
-                    tokio::fs::write(&tmp, &full).await?;
-                    tokio::fs::rename(&tmp, dest_path).await?;
-                    return Ok(());
+                            tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                        }
+                        Err(last_err)
+                    }));
                 }
+
+                for h in handles {
+                    h.await.map_err(|e| AppError::internal(e.to_string()))??;
+                }
+                file_arc.lock().await.flush().await?;
+                drop(file_arc);
+                tokio::fs::rename(&tmp, dest_path).await?;
+                return Ok(());
             }
         }
 
-        // Single non-range fallback if CDN ignored Range or returned 200
-        if status.as_u16() == 200 {
-            tokio::fs::write(&tmp, &first_bytes).await?;
-            tokio::fs::rename(&tmp, dest_path).await?;
-            return Ok(());
-        }
         Err(AppError::bad_gateway("Range fallback to yt-dlp"))
     }
 
-    /// Resolve audio for playback: local file if cached or auto_download, otherwise instant Range proxy.
+    /// Resolve audio for playback: local file if cached or auto_download, otherwise instant Range proxy with 18+/broken fallback.
     pub async fn resolve_track_audio_stream(
         &self,
         track_id: i64,
         auto_download: bool,
         data_saver: bool,
     ) -> Result<StreamTarget, AppError> {
-        let mut track = self
+        self.resolve_track_audio_stream_opts(track_id, auto_download, data_saver, false).await
+    }
+
+    pub async fn resolve_track_audio_stream_opts(
+        &self,
+        track_id: i64,
+        auto_download: bool,
+        data_saver: bool,
+        force_recover: bool,
+    ) -> Result<StreamTarget, AppError> {
+        let track = self
             .db
             .get_track(track_id)
             .await?
             .ok_or_else(|| AppError::not_found("Трек не найден"))?;
 
-        if track.is_cached {
-            if let Some(af) = track.audio_file {
+        if !force_recover && track.is_cached {
+            if let Some(ref af) = track.audio_file {
                 let p = self.paths.audio_dir.join(af);
                 if is_nonempty(&p) {
                     let mime = track
                         .audio_mime
+                        .clone()
                         .unwrap_or_else(|| mime_for_path(&p).to_string());
                     return Ok(StreamTarget::File(p, mime));
                 }
             }
         }
 
-        if auto_download {
+        if auto_download && !force_recover {
             let cached = self.cache_track_audio(track_id).await?;
             let af = cached
                 .audio_file
@@ -1769,38 +1994,128 @@ impl MediaService {
             return Ok(StreamTarget::File(p, mime));
         }
 
-        if track.source_url.as_deref().unwrap_or("").is_empty() {
-            let matched = self
-                .resolve_best_match(&track.artist, &track.title, track.duration_ms)
-                .await?
-                .ok_or_else(|| AppError::bad_gateway("Не удалось подобрать аудиоисточник"))?;
-            let cover_name = if track.cover_url.is_none() {
-                self.download_cover_hashed(matched.thumbnail.as_deref()).await
-            } else {
-                None
-            };
-            self.db
-                .update_track_media(
-                    track_id,
-                    matched.source_url.clone(),
-                    Some(matched.source_id),
-                    Some(matched.source_title),
-                    cover_name,
-                    None,
-                    None,
-                    None,
-                    None,
-                    if track.duration_ms <= 0 && matched.duration_ms > 0 { Some(matched.duration_ms) } else { None },
-                )
-                .await?;
-            let _ = self.db.set_track_source_type(track_id, matched.platform).await;
-            track.source_url = matched.source_url;
+        if force_recover || track.source_url.as_deref().unwrap_or("").is_empty() {
+            let bad = if force_recover { track.source_url.as_deref() } else { None };
+            if let Some((matched, target)) = self
+                .resolve_working_fallback(track_id, &track, bad, data_saver)
+                .await
+            {
+                let _ = matched;
+                return Ok(target);
+            }
+            if !force_recover {
+                return Err(AppError::bad_gateway("Не удалось подобрать рабочий аудиоисточник"));
+            }
         }
 
         let source_url = track
             .source_url
+            .clone()
             .ok_or_else(|| AppError::bad_gateway("Источник трека пуст"))?;
-        self.extract_audio_remote(&source_url, data_saver).await
+        match self.extract_audio_remote(&source_url, data_saver).await {
+            Ok(target) => Ok(target),
+            Err(first_err) => {
+                if let Some((_, target)) = self
+                    .resolve_working_fallback(track_id, &track, Some(source_url.as_str()), data_saver)
+                    .await
+                {
+                    Ok(target)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+
+    async fn resolve_working_fallback(
+        &self,
+        track_id: i64,
+        track: &TrackDto,
+        bad_url: Option<&str>,
+        data_saver: bool,
+    ) -> Option<(MediaEntry, StreamTarget)> {
+        let candidates = self
+            .collect_fallback_candidates(&track.artist, &track.title, track.duration_ms, bad_url)
+            .await;
+        for alt in candidates.into_iter().take(6) {
+            let Some(ref alt_url) = alt.source_url else {
+                continue;
+            };
+            if let Ok(target) = self.extract_audio_remote(alt_url, data_saver).await {
+                if alt.platform != "youtube" {
+                    self.remove_track_video_files(track_id);
+                }
+                let cover_name = if track.cover_url.is_none() {
+                    self.download_cover_hashed(alt.thumbnail.as_deref()).await
+                } else {
+                    None
+                };
+                let _ = self
+                    .db
+                    .update_track_media(
+                        track_id,
+                        Some(alt_url.clone()),
+                        Some(alt.source_id.clone()),
+                        Some(alt.source_title.clone()),
+                        cover_name,
+                        None,
+                        None,
+                        if alt.platform != "youtube" { Some(None) } else { None },
+                        if alt.platform != "youtube" { Some(None) } else { None },
+                        if track.duration_ms <= 0 && alt.duration_ms > 0 { Some(alt.duration_ms) } else { None },
+                    )
+                    .await;
+                let _ = self.db.set_track_source_type(track_id, alt.platform.clone()).await;
+                return Some((alt, target));
+            }
+        }
+        None
+    }
+
+    async fn collect_fallback_candidates(
+        &self,
+        artist: &str,
+        title: &str,
+        expected_ms: i64,
+        bad_url: Option<&str>,
+    ) -> Vec<MediaEntry> {
+        let base_q = format!("{artist} - {title}").trim_matches(|c| c == ' ' || c == '-').to_string();
+        let alt_q = format!("{artist} {title} audio").trim().to_string();
+        let sc_q = format!("{artist} {title}").trim().to_string();
+
+        let (yt1, yt2, sc1) = tokio::join!(
+            self.search_media(&base_q, "youtube", 1, 5),
+            self.search_media(&alt_q, "youtube", 1, 4),
+            self.search_media(&sc_q, "soundcloud", 1, 4)
+        );
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(b) = bad_url {
+            seen.insert(b.to_string());
+        }
+        let mut all = Vec::new();
+        for res in [yt1, yt2, sc1] {
+            if let Ok(list) = res {
+                for item in list {
+                    if let Some(ref u) = item.source_url {
+                        if seen.insert(u.clone()) {
+                            all.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        all.sort_by(|a, b| {
+            score_candidate(artist, title, expected_ms, b)
+                .total_cmp(&score_candidate(artist, title, expected_ms, a))
+        });
+        all
+    }
+
+    fn remove_track_video_files(&self, track_id: i64) {
+        let stem = format!("vid_tr_{track_id}");
+        if let Some(p) = find_existing_media(&self.paths.video_dir, &stem) {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     async fn get_cached_remote(&self, key: &str) -> Option<RemoteStreamInfo> {
@@ -1847,7 +2162,7 @@ impl MediaService {
                 out_tpl.to_string_lossy().to_string(),
                 source_url.to_string(),
             ],
-            120,
+            480,
         )
         .await?;
 
@@ -2661,7 +2976,10 @@ pub fn score_candidate(artist: &str, title: &str, expected_ms: i64, entry: &Medi
 
     if expected_ms > 0 && entry.duration_ms > 0 {
         let diff_s = (expected_ms - entry.duration_ms).abs() as f64 / 1000.0;
-        if diff_s <= 3.0 {
+        let expected_s = expected_ms as f64 / 1000.0;
+        if expected_s >= 1200.0 && diff_s <= expected_s * 0.06 {
+            score += 45.0;
+        } else if diff_s <= 3.0 {
             score += 65.0;
         } else if diff_s <= 8.0 {
             score += 45.0;
@@ -2685,17 +3003,34 @@ pub fn score_candidate(artist: &str, title: &str, expected_ms: i64, entry: &Medi
 
     let exp_tokens = tokenize(&expected_text);
     let cand_tokens = tokenize(&cand_all);
+    let cand_title_tokens = tokenize(&cand_title);
     if !exp_tokens.is_empty() {
         let overlap = exp_tokens.intersection(&cand_tokens).count() as f64 / exp_tokens.len() as f64;
         score += overlap * 40.0;
     }
 
-    for kw in PENALTY_KEYWORDS {
-        if cand_title.contains(kw) && !expected_text.contains(kw) {
-            score -= 55.0;
+    score -= unwanted_variant_penalty(&cand_title, &cand_title_tokens, &expected_text, &exp_tokens);
+    score
+}
+
+fn unwanted_variant_penalty(
+    cand_title_lower: &str,
+    cand_title_tokens: &HashSet<String>,
+    expected_lower: &str,
+    expected_tokens: &HashSet<String>,
+) -> f64 {
+    let mut penalty = 0.0;
+    for phrase in PENALTY_PHRASES {
+        if cand_title_lower.contains(phrase) && !expected_lower.contains(phrase) {
+            penalty += 85.0;
         }
     }
-    score
+    for word in PENALTY_WORDS {
+        if cand_title_tokens.contains(*word) && !expected_tokens.contains(*word) {
+            penalty += 75.0;
+        }
+    }
+    penalty
 }
 
 fn tokenize(s: &str) -> HashSet<String> {
@@ -2758,6 +3093,7 @@ pub fn sha16(input: &str) -> String {
 pub fn mime_for_ext(ext: &str) -> &'static str {
     match ext.to_lowercase().as_str() {
         "m4a" | "mp4" => "audio/mp4",
+        "aac" => "audio/aac",
         "mp3" => "audio/mpeg",
         "webm" => "audio/webm",
         "opus" | "ogg" => "audio/ogg",
@@ -2769,8 +3105,12 @@ pub fn mime_for_ext(ext: &str) -> &'static str {
 
 fn ext_for_mime(mime: &str) -> &'static str {
     let low = mime.to_lowercase();
-    if low.contains("mpeg") || low.contains("mp3") {
+    if low.contains("flac") {
+        "flac"
+    } else if low.contains("mpeg") || low.contains("mp3") {
         "mp3"
+    } else if low.contains("wav") {
+        "wav"
     } else if low.contains("webm") {
         "webm"
     } else if low.contains("ogg") || low.contains("opus") {
@@ -2947,4 +3287,536 @@ fn trim_oldest_files(dir: &Path, max_keep: usize) {
     for (_, old_path) in files.into_iter().skip(max_keep) {
         let _ = std::fs::remove_file(old_path);
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LyricsResult {
+    pub lyrics: String,
+    pub synced_lyrics: Option<String>,
+    pub source: String,
+    pub cached: bool,
+}
+
+fn track_cover_path(paths: &AppPaths, track: &TrackDto) -> Option<PathBuf> {
+    let cov_url = track.cover_url.as_deref()?;
+    let fname = cov_url.strip_prefix("/api/covers/")?;
+    let p = paths.covers_dir.join(fname);
+    if is_nonempty(&p) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+pub fn sanitize_track_filename(artist: &str, title: &str, ext: &str) -> String {
+    let raw = if artist.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        format!("{} - {}", artist.trim(), title.trim())
+    };
+    let sanitized: String = raw
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => ' ',
+            _ => c,
+        })
+        .collect();
+    let compact = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = if compact.is_empty() { "track".to_string() } else { compact };
+    let limited: String = base.chars().take(120).collect();
+    format!("{}.{}", limited.trim_matches('.'), ext.trim_start_matches('.'))
+}
+
+impl MediaService {
+    async fn transcode_audio_file(
+        &self,
+        input_path: &Path,
+        dest_path: &Path,
+        target_fmt: &str,
+        title: &str,
+        artist: &str,
+        cover_path: Option<&Path>,
+    ) -> Result<(), AppError> {
+        if !self.paths.ffmpeg_bin.is_file() {
+            return Err(AppError::internal("ffmpeg не найден"));
+        }
+        let tmp_out = dest_path.with_extension(format!("tmp.{target_fmt}"));
+        let _ = std::fs::remove_file(&tmp_out);
+
+        let mut cmd = Command::new(&self.paths.ffmpeg_bin);
+        cmd.arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-y")
+            .arg("-i")
+            .arg(input_path);
+
+        let has_cov = cover_path.is_some_and(is_nonempty);
+        if let Some(cov) = cover_path.filter(|p| is_nonempty(p)) {
+            cmd.arg("-i").arg(cov);
+        }
+
+        if has_cov {
+            cmd.args(["-map", "0:a:0", "-map", "1:v:0", "-disposition:v:0", "attached_pic"]);
+        } else {
+            cmd.arg("-vn");
+        }
+
+        if target_fmt == "flac" {
+            cmd.args(["-c:a", "flac", "-compression_level", "8"]);
+        } else {
+            cmd.args(["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"]);
+        }
+        if has_cov {
+            cmd.args(["-c:v", "mjpeg"]);
+        }
+        if !title.trim().is_empty() {
+            cmd.arg("-metadata").arg(format!("title={}", title.trim()));
+        }
+        if !artist.trim().is_empty() {
+            cmd.arg("-metadata").arg(format!("artist={}", artist.trim()));
+        }
+        cmd.arg("-metadata").arg("album=AmorikFM");
+        cmd.arg(&tmp_out);
+
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| AppError::internal(format!("Не удалось запустить ffmpeg: {e}")))?;
+        let out = tokio::time::timeout(std::time::Duration::from_secs(900), child.wait_with_output())
+            .await
+            .map_err(|_| AppError::bad_gateway("Превышено время конвертации аудио"))??;
+        if !out.status.success() || !is_nonempty(&tmp_out) {
+            let _ = std::fs::remove_file(&tmp_out);
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(AppError::bad_gateway(format!("Ошибка ffmpeg: {}", err.trim())));
+        }
+        tokio::fs::rename(&tmp_out, dest_path).await?;
+        Ok(())
+    }
+
+    pub async fn export_track_file_to_music(
+        &self,
+        track: &TrackDto,
+        src_path: &Path,
+    ) -> Result<PathBuf, AppError> {
+        let export_dir = crate::config::user_music_export_dir(&self.paths);
+        tokio::fs::create_dir_all(&export_dir).await?;
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp3");
+        let name = sanitize_track_filename(&track.artist, &track.title, ext);
+        let dest = export_dir.join(name);
+        if src_path != dest {
+            tokio::fs::copy(src_path, &dest).await?;
+        }
+        Ok(dest)
+    }
+
+    pub async fn get_or_fetch_track_lyrics(
+        &self,
+        track_id: i64,
+        force_refresh: bool,
+    ) -> Result<LyricsResult, AppError> {
+        let track = self
+            .db
+            .get_track(track_id)
+            .await?
+            .ok_or_else(|| AppError::not_found("Трек не найден"))?;
+
+        if !force_refresh {
+            if let Some((plain, synced)) = self.db.get_track_lyrics(track_id).await? {
+                if plain.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || synced.as_deref().is_some_and(|s| !s.trim().is_empty())
+                {
+                    let display = plain
+                        .clone()
+                        .unwrap_or_else(|| strip_lrc_timestamps(synced.as_deref().unwrap_or("")));
+                    return Ok(LyricsResult {
+                        lyrics: display,
+                        synced_lyrics: synced,
+                        source: "Кэш медиатеки".to_string(),
+                        cached: true,
+                    });
+                }
+            }
+        }
+
+        let res = self
+            .lookup_external_lyrics(
+                &track.title,
+                &track.artist,
+                track.duration_ms,
+                track.source_url.as_deref(),
+            )
+            .await?;
+
+        let _ = self
+            .db
+            .save_track_lyrics(track_id, Some(res.lyrics.clone()), res.synced_lyrics.clone())
+            .await;
+
+        Ok(res)
+    }
+
+    pub async fn lookup_external_lyrics(
+        &self,
+        raw_title: &str,
+        raw_artist: &str,
+        duration_ms: i64,
+        source_url: Option<&str>,
+    ) -> Result<LyricsResult, AppError> {
+        let clean_title = clean_meta_for_lyrics(raw_title);
+        let clean_artist = clean_meta_for_lyrics(raw_artist);
+        let primary_artist = clean_artist
+            .split([',', '&'])
+            .next()
+            .unwrap_or(&clean_artist)
+            .split(" feat")
+            .next()
+            .unwrap_or(&clean_artist)
+            .trim()
+            .to_string();
+
+        // 1) Exact match via LRCLIB
+        if let Some(res) = self.fetch_lrclib_exact(&clean_title, &clean_artist, duration_ms).await {
+            return Ok(res);
+        }
+
+        // 2) Structured search via LRCLIB (track_name + artist_name, then primary artist, then broad query & swapped)
+        let mut search_urls = vec![
+            format!(
+                "https://lrclib.net/api/search?track_name={}&artist_name={}",
+                urlencoding_param(&clean_title),
+                urlencoding_param(&clean_artist)
+            ),
+        ];
+        if !primary_artist.is_empty() && primary_artist != clean_artist {
+            search_urls.push(format!(
+                "https://lrclib.net/api/search?track_name={}&artist_name={}",
+                urlencoding_param(&clean_title),
+                urlencoding_param(&primary_artist)
+            ));
+        }
+        search_urls.push(format!(
+            "https://lrclib.net/api/search?q={}",
+            urlencoding_param(&format!("{primary_artist} {clean_title}"))
+        ));
+        if clean_title.chars().count() >= 4 {
+            search_urls.push(format!(
+                "https://lrclib.net/api/search?q={}",
+                urlencoding_param(&clean_title)
+            ));
+        }
+
+        for u in search_urls {
+            if let Some(res) = self.fetch_lrclib_search(&u, &clean_title, &clean_artist, duration_ms).await {
+                return Ok(res);
+            }
+        }
+
+        // 3) Fallback: lyrics.ovh
+        for art in [&clean_artist, &primary_artist] {
+            if art.trim().is_empty() || clean_title.trim().is_empty() {
+                continue;
+            }
+            let lovh = format!(
+                "https://api.lyrics.ovh/v1/{}/{}",
+                urlencoding_path_seg(art),
+                urlencoding_path_seg(&clean_title)
+            );
+            if let Ok(resp) = self
+                .http
+                .get(&lovh)
+                .header(reqwest::header::USER_AGENT, "AmorikFM/2.1.5")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(txt) = val["lyrics"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            return Ok(LyricsResult {
+                                lyrics: txt.to_string(),
+                                synced_lyrics: None,
+                                source: "Lyrics.ovh".to_string(),
+                                cached: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4) Fallback: YouTube Subtitles (manual / auto captions) for live mixes, remixes, covers & rare tracks
+        let yt_url = if let Some(u) = source_url.filter(|u| is_youtube_url(u)) {
+            Some(u.to_string())
+        } else {
+            self.search_media(&format!("{clean_artist} {clean_title}"), "youtube", 1, 2)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().find_map(|x| x.source_url))
+        };
+        if let Some(u) = yt_url {
+            if let Some(res) = self.fetch_youtube_vtt_lyrics(&u).await {
+                return Ok(res);
+            }
+        }
+
+        Err(AppError::not_found("Текст для этого трека пока не найден — вы можете вставить его вручную"))
+    }
+
+    async fn fetch_lrclib_exact(&self, title: &str, artist: &str, duration_ms: i64) -> Option<LyricsResult> {
+        if title.is_empty() || artist.is_empty() {
+            return None;
+        }
+        let mut url = format!(
+            "https://lrclib.net/api/get?track_name={}&artist_name={}",
+            urlencoding_param(title),
+            urlencoding_param(artist)
+        );
+        if duration_ms > 0 {
+            url.push_str(&format!("&duration={}", (duration_ms / 1000).max(1)));
+        }
+        let resp = self
+            .http
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, "AmorikFM/2.1.5")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let item: Value = resp.json().await.ok()?;
+        lrclib_item_to_result(&item)
+    }
+
+    async fn fetch_lrclib_search(
+        &self,
+        url: &str,
+        want_title: &str,
+        want_artist: &str,
+        duration_ms: i64,
+    ) -> Option<LyricsResult> {
+        let resp = self
+            .http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, "AmorikFM/2.1.5")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let list: Value = resp.json().await.ok()?;
+        let arr = list.as_array()?;
+        let wt = want_title.to_lowercase();
+        let wa = want_artist.to_lowercase();
+        let mut best: Option<(i64, &Value)> = None;
+        for it in arr {
+            let has_text = it["syncedLyrics"].as_str().is_some_and(|s| !s.trim().is_empty())
+                || it["plainLyrics"].as_str().is_some_and(|s| !s.trim().is_empty());
+            if !has_text {
+                continue;
+            }
+            let tn = it["trackName"].as_str().unwrap_or("").to_lowercase();
+            let an = it["artistName"].as_str().unwrap_or("").to_lowercase();
+            let mut sc = 0i64;
+            if tn == wt {
+                sc += 60;
+            } else if tn.contains(&wt) || wt.contains(&tn) {
+                sc += 30;
+            }
+            if !wa.is_empty() && (an == wa || an.contains(&wa) || wa.contains(&an)) {
+                sc += 45;
+            }
+            if it["syncedLyrics"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                sc += 20;
+            }
+            if duration_ms > 0 {
+                if let Some(d_sec) = it["duration"].as_f64() {
+                    let diff = ((duration_ms as f64 / 1000.0) - d_sec).abs();
+                    if diff <= 5.0 {
+                        sc += 25;
+                    } else if diff > 40.0 {
+                        sc -= 25;
+                    }
+                }
+            }
+            if best.map(|b| sc > b.0).unwrap_or(true) {
+                best = Some((sc, it));
+            }
+        }
+        best.and_then(|(sc, it)| if sc >= 20 { lrclib_item_to_result(it) } else { None })
+    }
+
+    async fn fetch_youtube_vtt_lyrics(&self, yt_url: &str) -> Option<LyricsResult> {
+        let tmp_dir = std::env::temp_dir().join(format!("amorik_subs_{}", sha16(yt_url)));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let tpl = tmp_dir.join("sub.%(ext)s").to_string_lossy().to_string();
+
+        let _ = self
+            .run_ytdlp(
+                &[
+                    "--no-playlist".to_string(),
+                    "--skip-download".to_string(),
+                    "--write-sub".to_string(),
+                    "--write-auto-sub".to_string(),
+                    "--sub-langs".to_string(),
+                    "ru,en,en-US,en-GB".to_string(),
+                    "--sub-format".to_string(),
+                    "vtt".to_string(),
+                    "-o".to_string(),
+                    tpl,
+                    yt_url.to_string(),
+                ],
+                25,
+            )
+            .await;
+
+        let mut picked: Option<PathBuf> = None;
+        if let Ok(rd) = std::fs::read_dir(&tmp_dir) {
+            let mut candidates: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("vtt") && is_nonempty(p))
+                .collect();
+            candidates.sort_by_key(|p| {
+                let name = p.to_string_lossy().to_lowercase();
+                if name.contains(".ru.") { 0 } else if name.contains(".en.") { 1 } else { 2 }
+            });
+            picked = candidates.into_iter().next();
+        }
+        let res = picked
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| vtt_to_lyrics_result(&raw));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        res
+    }
+}
+
+fn clean_meta_for_lyrics(s: &str) -> String {
+    static BRACKETS_RE: OnceLock<Regex> = OnceLock::new();
+    let br = BRACKETS_RE.get_or_init(|| {
+        Regex::new(r"(?i)(\s*[\[(][^)\]]*(official|audio|video|lyrics|visualizer|remaster|explicit|slowed|reverb|speed up|feat\.?|ft\.?)[^)\]]*[\])])").unwrap()
+    });
+    let stripped = br.replace_all(s, "");
+    stripped
+        .replace("— Topic", "")
+        .replace("- Topic", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn urlencoding_param(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn urlencoding_path_seg(s: &str) -> String {
+    urlencoding_param(s).replace('+', "%20")
+}
+
+fn lrclib_item_to_result(item: &Value) -> Option<LyricsResult> {
+    let synced = item["syncedLyrics"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let plain = item["plainLyrics"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| synced.as_deref().map(strip_lrc_timestamps));
+    let plain_str = plain?;
+    Some(LyricsResult {
+        lyrics: plain_str,
+        synced_lyrics: synced,
+        source: "LRCLIB".to_string(),
+        cached: false,
+    })
+}
+
+fn strip_lrc_timestamps(lrc: &str) -> String {
+    static LRC_TS: OnceLock<Regex> = OnceLock::new();
+    let re = LRC_TS.get_or_init(|| Regex::new(r"^\s*\[[^\]]+\]\s*").unwrap());
+    lrc.lines()
+        .map(|l| re.replace(l, "").trim().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn vtt_to_lyrics_result(vtt: &str) -> Option<LyricsResult> {
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    let mut synced_lines: Vec<String> = Vec::new();
+    let mut plain_lines: Vec<String> = Vec::new();
+    let mut cur_ts: Option<String> = None;
+
+    for raw_line in vtt.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with("WEBVTT")
+            || line.starts_with("Kind:")
+            || line.starts_with("Language:")
+        {
+            continue;
+        }
+        if let Some((start_raw, _)) = line.split_once("-->") {
+            let s = start_raw.trim().replace(',', ".");
+            let parts: Vec<&str> = s.split(':').collect();
+            let (mins, secs) = match parts.len() {
+                3 => {
+                    let h: u64 = parts[0].parse().unwrap_or(0);
+                    let m: u64 = parts[1].parse().unwrap_or(0);
+                    (h * 60 + m, parts[2])
+                }
+                2 => (parts[0].parse().unwrap_or(0), parts[1]),
+                _ => (0, "00.00"),
+            };
+            let sec_short = if secs.len() >= 5 { &secs[..5] } else { secs };
+            cur_ts = Some(format!("[{mins:02}:{sec_short}]"));
+            continue;
+        }
+        if line.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let clean = tag_re.replace_all(line, "").trim().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        if plain_lines.last().map(|x| x == &clean).unwrap_or(false) {
+            continue;
+        }
+        if let Some(ts) = cur_ts.take() {
+            synced_lines.push(format!("{ts} {clean}"));
+        }
+        plain_lines.push(clean);
+    }
+
+    if plain_lines.is_empty() {
+        return None;
+    }
+    Some(LyricsResult {
+        lyrics: plain_lines.join("\n"),
+        synced_lyrics: if synced_lines.is_empty() {
+            None
+        } else {
+            Some(synced_lines.join("\n"))
+        },
+        source: "Субтитры YouTube".to_string(),
+        cached: false,
+    })
 }

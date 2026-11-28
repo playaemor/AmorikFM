@@ -52,7 +52,7 @@ jobs:
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "2.1.4"
+          $ver = "2.1.5"
           if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $ver = $matches[1] }
           $root = (Get-Location).Path
           $lines = @(
@@ -162,14 +162,20 @@ jobs:
     needs: [build-windows, build-android]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: '*'
           merge-multiple: true
 
+      - name: Prepare release notes
+        run: |
+          python3 -c "import json; d = json.load(open('version.json', encoding='utf-8')); open('RELEASE_NOTES.md', 'w', encoding='utf-8').write(d.get('notes', '') + '\n')"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: RELEASE_NOTES.md
           files: |
             AmorikFM_Setup.exe
             AmorikFM.apk

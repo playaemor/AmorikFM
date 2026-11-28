@@ -40,6 +40,9 @@ pub struct AppSettings {
     pub autostart: bool,
     pub minimize_to_tray: bool,
     pub cover_repair_v21: bool,
+    pub download_format: String, // "mp3" | "flac" | "original"
+    pub export_to_music: bool,
+    pub auto_cache_frequent: bool,
 }
 
 impl Default for AppSettings {
@@ -57,6 +60,9 @@ impl Default for AppSettings {
             autostart: false,
             minimize_to_tray: true,
             cover_repair_v21: false,
+            download_format: "mp3".to_string(),
+            export_to_music: true,
+            auto_cache_frequent: true,
         }
     }
 }
@@ -207,4 +213,14 @@ pub fn set_windows_autostart(enabled: bool) -> std::io::Result<()> {
     #[cfg(not(windows))]
     let _ = enabled;
     Ok(())
+}
+
+pub fn user_music_export_dir(paths: &AppPaths) -> PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("Music").join("AmorikFM");
+        }
+    }
+    paths.audio_dir.join("exports")
 }

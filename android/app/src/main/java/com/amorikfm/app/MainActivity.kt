@@ -36,6 +36,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var lastRootBackMs: Long = 0L
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -140,10 +141,21 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    moveTaskToBack(true)
+                webView.evaluateJavascript("window.__amorikHandleBack ? window.__amorikHandleBack() : 'root'") { raw ->
+                    val handled = raw != null && raw.contains("handled")
+                    if (!handled) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastRootBackMs < 2000L) {
+                            moveTaskToBack(true)
+                        } else {
+                            lastRootBackMs = now
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Нажмите ещё раз, чтобы свернуть AmorikFM",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 }
             }
         })

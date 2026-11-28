@@ -11,7 +11,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -36,7 +39,11 @@ class PlaybackService : Service() {
         const val ACTION_PREV = "com.amorikfm.app.ACTION_PREV"
         const val ACTION_PLAY_PAUSE = "com.amorikfm.app.ACTION_PLAY_PAUSE"
         const val ACTION_NEXT = "com.amorikfm.app.ACTION_NEXT"
+        const val ACTION_TOGGLE_LIKE = "com.amorikfm.app.ACTION_TOGGLE_LIKE"
+        const val ACTION_TOGGLE_SHUFFLE = "com.amorikfm.app.ACTION_TOGGLE_SHUFFLE"
         const val ACTION_UPDATE = "com.amorikfm.app.ACTION_UPDATE"
+        const val CUSTOM_ACTION_LIKE = "TOGGLE_LIKE"
+        const val CUSTOM_ACTION_SHUFFLE = "TOGGLE_SHUFFLE"
 
         @Volatile
         var instance: PlaybackService? = null
@@ -77,10 +84,16 @@ class PlaybackService : Service() {
 
     private lateinit var mediaSession: MediaSessionCompat
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var pausedByTransientFocus: Boolean = false
 
     private var curTitle: String = "AmorikFM"
     private var curArtist: String = "Готов к воспроизведению"
     private var curPlaying: Boolean = false
+    private var curLiked: Boolean = false
+    private var curShuffle: Boolean = false
     private var curPosMs: Long = 0L
     private var curDurMs: Long = 0L
     private var curCoverUrl: String = ""
@@ -105,6 +118,39 @@ class PlaybackService : Service() {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "amorikfm:playback").apply {
             setReferenceCounted(false)
         }
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        wifiLock = @Suppress("DEPRECATION") wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "amorikfm:wifi").apply {
+            setReferenceCounted(false)
+        }
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener { change ->
+                when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                        if (curPlaying) {
+                            pausedByTransientFocus = true
+                            dispatchCommand("pause", 0L)
+                        }
+                    }
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        if (pausedByTransientFocus && !curPlaying) {
+                            pausedByTransientFocus = false
+                            dispatchCommand("play", 0L)
+                        }
+                    }
+                    AudioManager.AUDIOFOCUS_LOSS -> {
+                        pausedByTransientFocus = false
+                        if (curPlaying) dispatchCommand("pause", 0L)
+                    }
+                }
+            }
+            .build()
 
         mediaSession = MediaSessionCompat(this, "AmorikFM").apply {
             setCallback(object : MediaSessionCompat.Callback() {
@@ -133,6 +179,13 @@ class PlaybackService : Service() {
                 override fun onStop() {
                     dispatchCommand("pause", 0L)
                 }
+
+                override fun onCustomAction(action: String?, extras: android.os.Bundle?) {
+                    when (action) {
+                        CUSTOM_ACTION_LIKE -> dispatchCommand("toggle_like", 0L)
+                        CUSTOM_ACTION_SHUFFLE -> dispatchCommand("toggle_shuffle", 0L)
+                    }
+                }
             })
             isActive = true
         }
@@ -156,6 +209,8 @@ class PlaybackService : Service() {
                 ACTION_PREV -> dispatchCommand("prev", 0L)
                 ACTION_PLAY_PAUSE -> dispatchCommand(if (curPlaying) "pause" else "play", 0L)
                 ACTION_NEXT -> dispatchCommand("next", 0L)
+                ACTION_TOGGLE_LIKE -> dispatchCommand("toggle_like", 0L)
+                ACTION_TOGGLE_SHUFFLE -> dispatchCommand("toggle_shuffle", 0L)
                 ACTION_UPDATE -> latestStateJson?.let { applyStateJson(it) }
                 else -> startForeground(NOTIF_ID, buildNotification())
             }
@@ -171,6 +226,8 @@ class PlaybackService : Service() {
             val title = obj.optString("title", "AmorikFM").ifBlank { "AmorikFM" }
             val artist = obj.optString("artist", "AmorikFM").ifBlank { "AmorikFM" }
             val playing = obj.optBoolean("is_playing", false)
+            val liked = obj.optBoolean("is_liked", false)
+            val shuffle = obj.optBoolean("shuffle", false)
             val posMs = obj.optLong("position_ms", 0L).coerceAtLeast(0L)
             val durMs = obj.optLong("duration_ms", 0L).coerceAtLeast(0L)
             val covRaw = obj.optString("cover_url", "")
@@ -186,13 +243,21 @@ class PlaybackService : Service() {
             curTitle = title
             curArtist = artist
             curPlaying = playing
+            curLiked = liked
+            curShuffle = shuffle
             curPosMs = posMs
             curDurMs = durMs
 
-            if (playing && !wasPlaying) {
-                runCatching { wakeLock?.let { if (!it.isHeld) it.acquire(4 * 60 * 60 * 1000L) } }
-            } else if (!playing && wasPlaying) {
+            if (playing) {
+                runCatching { wakeLock?.let { if (!it.isHeld) it.acquire(6 * 60 * 60 * 1000L) } }
+                runCatching { wifiLock?.let { if (!it.isHeld) it.acquire() } }
+                if (!wasPlaying) {
+                    runCatching { focusRequest?.let { req -> audioManager?.requestAudioFocus(req) } }
+                    pausedByTransientFocus = false
+                }
+            } else if (wasPlaying) {
                 runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+                runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
             }
 
             val metaKey = "$title|$artist|$durMs"
@@ -258,8 +323,20 @@ class PlaybackService : Service() {
             PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
             PlaybackStateCompat.ACTION_SEEK_TO or
             PlaybackStateCompat.ACTION_STOP
+        val likeAction = PlaybackStateCompat.CustomAction.Builder(
+            CUSTOM_ACTION_LIKE,
+            if (curLiked) "Убрать из любимого" else "В любимое",
+            if (curLiked) R.drawable.ic_action_like_filled else R.drawable.ic_action_like_outline
+        ).build()
+        val shuffleAction = PlaybackStateCompat.CustomAction.Builder(
+            CUSTOM_ACTION_SHUFFLE,
+            if (curShuffle) "Перемешивание вкл" else "Перемешать",
+            if (curShuffle) R.drawable.ic_action_shuffle_on else R.drawable.ic_action_shuffle_off
+        ).build()
         val state = PlaybackStateCompat.Builder()
             .setActions(actions)
+            .addCustomAction(likeAction)
+            .addCustomAction(shuffleAction)
             .setState(stateCode, curPosMs, if (curPlaying) 1.0f else 0f)
             .build()
         mediaSession.setPlaybackState(state)
@@ -282,6 +359,9 @@ class PlaybackService : Service() {
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val openPi = PendingIntent.getActivity(this, 0, openIntent, piFlags)
 
+        val likePi = PendingIntent.getService(
+            this, 4, Intent(this, PlaybackService::class.java).setAction(ACTION_TOGGLE_LIKE), piFlags
+        )
         val prevPi = PendingIntent.getService(
             this, 1, Intent(this, PlaybackService::class.java).setAction(ACTION_PREV), piFlags
         )
@@ -290,6 +370,9 @@ class PlaybackService : Service() {
         )
         val nextPi = PendingIntent.getService(
             this, 3, Intent(this, PlaybackService::class.java).setAction(ACTION_NEXT), piFlags
+        )
+        val shufflePi = PendingIntent.getService(
+            this, 5, Intent(this, PlaybackService::class.java).setAction(ACTION_TOGGLE_SHUFFLE), piFlags
         )
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -302,17 +385,27 @@ class PlaybackService : Service() {
             .setOnlyAlertOnce(true)
             .setOngoing(curPlaying)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .addAction(android.R.drawable.ic_media_previous, "Назад", prevPi)
             .addAction(
-                if (curPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (curLiked) R.drawable.ic_action_like_filled else R.drawable.ic_action_like_outline,
+                if (curLiked) "Убрать лайк" else "Нравится",
+                likePi
+            )
+            .addAction(R.drawable.ic_action_prev, "Назад", prevPi)
+            .addAction(
+                if (curPlaying) R.drawable.ic_action_pause else R.drawable.ic_action_play,
                 if (curPlaying) "Пауза" else "Играть",
                 playPausePi
             )
-            .addAction(android.R.drawable.ic_media_next, "Вперёд", nextPi)
+            .addAction(R.drawable.ic_action_next, "Вперёд", nextPi)
+            .addAction(
+                if (curShuffle) R.drawable.ic_action_shuffle_on else R.drawable.ic_action_shuffle_off,
+                "Перемешать",
+                shufflePi
+            )
             .setStyle(
                 MediaStyle()
                     .setMediaSession(mediaSession.sessionToken)
-                    .setShowActionsInCompactView(0, 1, 2)
+                    .setShowActionsInCompactView(1, 2, 3)
             )
 
         curCoverBitmap?.let { builder.setLargeIcon(it) }
@@ -333,6 +426,8 @@ class PlaybackService : Service() {
     override fun onDestroy() {
         if (instance === this) instance = null
         runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+        runCatching { focusRequest?.let { req -> audioManager?.abandonAudioFocusRequest(req) } }
         runCatching { unregisterReceiver(noisyReceiver) }
         runCatching { mediaSession.release() }
         super.onDestroy()

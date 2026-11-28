@@ -29,3 +29,5 @@ AmorikFM.apk
 .DS_Store
 Thumbs.db
 мой_плейлист_*.json
+*.docx
+~$*.docx

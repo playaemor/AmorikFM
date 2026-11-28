@@ -14,10 +14,10 @@ use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
-use crate::config::{set_windows_autostart, CustomColors};
+use crate::config::{set_windows_autostart, user_music_export_dir, CustomColors};
 use crate::db::{BulkTrackInsert, ProfileSnapshot, TrackDto};
 use crate::error::AppError;
-use crate::media::{classify_url, mime_for_path, parse_import_text, sha16, MediaEntry, StreamTarget};
+use crate::media::{classify_url, mime_for_path, parse_import_text, sanitize_track_filename, sha16, MediaEntry, StreamTarget};
 use crate::AppState;
 
 pub fn api_router() -> Router<Arc<AppState>> {
@@ -42,10 +42,14 @@ pub fn api_router() -> Router<Arc<AppState>> {
         // Tracks
         .route("/api/tracks", get(list_tracks))
         .route("/api/tracks/upload", post(upload_track))
-        .route("/api/tracks/{id}", axum::routing::patch(update_track).delete(delete_track))
+        .route("/api/tracks/{id}", get(get_track).patch(update_track).delete(delete_track))
         .route("/api/tracks/{id}/like", post(toggle_like))
         .route("/api/tracks/{id}/play", post(record_play))
+        .route("/api/tracks/{id}/prepare", post(prepare_track_stream))
         .route("/api/tracks/{id}/cache", post(cache_track))
+        .route("/api/tracks/{id}/download-file", get(download_track_file))
+        .route("/api/tracks/{id}/export-music", post(export_track_music))
+        .route("/api/tracks/{id}/lyrics", get(get_track_lyrics).post(save_track_lyrics))
         .route("/api/tracks/{id}/cache-video", post(cache_track_video))
         .route("/api/tracks/{id}/source", post(switch_track_source))
         .route("/api/tracks/{id}/stream", get(stream_track))
@@ -54,6 +58,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         // Discovery & External Media
         .route("/api/media/search", get(search_media))
         .route("/api/media/feed", get(discovery_feed))
+        .route("/api/media/lyrics", get(get_external_lyrics))
         .route("/api/media/inspect", post(inspect_url))
         .route("/api/media/import-url", post(import_url))
         .route("/api/media/import-text", post(import_text))
@@ -75,6 +80,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/api/app/update-check", get(check_app_update))
         .route("/api/app/update-install", post(install_app_update))
         .route("/api/app/repair-covers", post(repair_covers_endpoint))
+        .route("/api/app/open-music-folder", post(open_music_folder))
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +254,43 @@ struct UpdateSettingsPayload {
     custom_colors: Option<CustomColors>,
     autostart: Option<bool>,
     minimize_to_tray: Option<bool>,
+    download_format: Option<String>,
+    export_to_music: Option<bool>,
+    auto_cache_frequent: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct TrackStreamQuery {
+    #[serde(default)]
+    recover: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct CacheTrackPayload {
+    format: Option<String>,
+    export_music: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct LyricsQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Deserialize)]
+struct ExternalLyricsQuery {
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    duration_ms: i64,
+    source_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SaveLyricsPayload {
+    lyrics: Option<String>,
+    synced_lyrics: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -280,14 +323,43 @@ async fn stream_target(
     match target {
         StreamTarget::File(path, mime) => stream_file_range(headers, &path, &mime).await,
         StreamTarget::Remote(info) => {
-            let mut req = state.media.http.get(&info.url);
+            let client = &state.media.stream_http;
+            let raw_range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+            // Window open-ended Range requests on googlevideo to 6 MB segments so 1+ hour mixes seek & buffer fast without CDN throttling
+            let windowed_range: Option<String> = if info.url.contains("googlevideo.com") {
+                if let Some(rv) = raw_range.filter(|r| r.starts_with("bytes=") && r.trim().ends_with('-')) {
+                    if let Ok(start) = rv.trim().trim_start_matches("bytes=").trim_end_matches('-').parse::<u64>() {
+                        Some(format!("bytes={}-{}", start, start + 6 * 1024 * 1024 - 1))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mut req = client.get(&info.url);
             for (k, v) in &info.headers {
                 req = req.header(k, v);
             }
-            if let Some(range) = headers.get(header::RANGE) {
+            if let Some(ref wr) = windowed_range {
+                req = req.header(header::RANGE, wr);
+            } else if let Some(range) = headers.get(header::RANGE) {
                 req = req.header(header::RANGE, range);
             }
-            let resp = req.send().await?;
+            let mut resp = req.send().await?;
+            if windowed_range.is_some() && resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                let mut retry = client.get(&info.url);
+                for (k, v) in &info.headers {
+                    retry = retry.header(k, v);
+                }
+                if let Some(range) = headers.get(header::RANGE) {
+                    retry = retry.header(header::RANGE, range);
+                }
+                resp = retry.send().await?;
+            }
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::OK);
             let mut builder = Response::builder()
@@ -820,6 +892,18 @@ async fn list_tracks(
     Ok(Json(json!(items)))
 }
 
+async fn get_track(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, AppError> {
+    let tr = state
+        .db
+        .get_track(id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Трек не найден"))?;
+    Ok(Json(json!(tr)))
+}
+
 async fn update_track(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<i64>,
@@ -856,15 +940,148 @@ async fn record_play(
         .increment_play_count(id)
         .await?
         .ok_or_else(|| AppError::not_found("Трек не найден"))?;
+    let (auto_freq, fmt, exp) = {
+        let s = state.settings.read().await;
+        (s.auto_cache_frequent, s.download_format.clone(), s.export_to_music)
+    };
+    if auto_freq && tr.play_count >= 3 && !tr.is_cached {
+        let st_bg = state.clone();
+        tokio::spawn(async move {
+            let _ = st_bg.media.cache_track_audio_with_opts(id, Some(&fmt), exp).await;
+        });
+    }
     Ok(Json(json!(tr)))
+}
+
+async fn prepare_track_stream(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, AppError> {
+    let data_saver = state.settings.read().await.data_saver;
+    let _ = state.media.resolve_track_audio_stream_opts(id, false, data_saver, false).await?;
+    let tr = state.db.get_track(id).await?;
+    Ok(Json(json!({ "ok": true, "track": tr })))
 }
 
 async fn cache_track(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<i64>,
+    Query(q): Query<CacheTrackPayload>,
+    payload: Option<Json<CacheTrackPayload>>,
 ) -> Result<Json<Value>, AppError> {
-    let tr = state.media.cache_track_audio(id).await?;
+    let body = payload.map(|p| p.0).unwrap_or_default();
+    let (def_fmt, def_exp) = {
+        let s = state.settings.read().await;
+        (s.download_format.clone(), s.export_to_music)
+    };
+    let fmt = body.format.or(q.format).unwrap_or(def_fmt);
+    let exp = body.export_music.or(q.export_music).unwrap_or(def_exp);
+    let tr = state.media.cache_track_audio_with_opts(id, Some(&fmt), exp).await?;
     Ok(Json(json!(tr)))
+}
+
+async fn export_track_music(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+    payload: Option<Json<CacheTrackPayload>>,
+) -> Result<Json<Value>, AppError> {
+    let body = payload.map(|p| p.0).unwrap_or_default();
+    let def_fmt = state.settings.read().await.download_format.clone();
+    let fmt = body.format.unwrap_or(def_fmt);
+    let tr = state.media.cache_track_audio_with_opts(id, Some(&fmt), true).await?;
+    let file_name = tr
+        .audio_file
+        .as_deref()
+        .map(|af| {
+            let p = PathBuf::from(af);
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp3");
+            sanitize_track_filename(&tr.artist, &tr.title, ext)
+        })
+        .unwrap_or_else(|| sanitize_track_filename(&tr.artist, &tr.title, "mp3"));
+    let exported_path = user_music_export_dir(&state.paths).join(&file_name);
+    Ok(Json(json!({
+        "ok": true,
+        "track": tr,
+        "file_path": exported_path.to_string_lossy().to_string(),
+        "file_name": file_name,
+    })))
+}
+
+async fn download_track_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+    Query(q): Query<CacheTrackPayload>,
+) -> Result<Response, AppError> {
+    let (def_fmt, def_exp) = {
+        let s = state.settings.read().await;
+        (s.download_format.clone(), s.export_to_music)
+    };
+    let fmt = q.format.unwrap_or(def_fmt);
+    let tr = state.media.cache_track_audio_with_opts(id, Some(&fmt), def_exp).await?;
+    let af = tr
+        .audio_file
+        .ok_or_else(|| AppError::not_found("Аудиофайл не найден"))?;
+    let path = state.paths.audio_dir.join(&af);
+    let bytes = tokio::fs::read(&path).await?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp3");
+    let mime = mime_for_path(&path);
+    let safe_name = sanitize_track_filename(&tr.artist, &tr.title, ext);
+    let encoded_name: String = url::form_urlencoded::byte_serialize(safe_name.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    let ascii_name: String = safe_name
+        .chars()
+        .map(|c| if c.is_ascii() && c != '"' { c } else { '_' })
+        .collect();
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}"),
+        )
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .body(Body::from(bytes))
+        .unwrap())
+}
+
+async fn get_track_lyrics(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+    Query(q): Query<LyricsQuery>,
+) -> Result<Json<Value>, AppError> {
+    let res = state.media.get_or_fetch_track_lyrics(id, q.refresh).await?;
+    Ok(Json(json!(res)))
+}
+
+async fn save_track_lyrics(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+    Json(payload): Json<SaveLyricsPayload>,
+) -> Result<Json<Value>, AppError> {
+    let tr = state
+        .db
+        .save_track_lyrics(id, payload.lyrics, payload.synced_lyrics)
+        .await?
+        .ok_or_else(|| AppError::not_found("Трек не найден"))?;
+    Ok(Json(json!(tr)))
+}
+
+async fn get_external_lyrics(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ExternalLyricsQuery>,
+) -> Result<Json<Value>, AppError> {
+    let res = state
+        .media
+        .lookup_external_lyrics(&q.title, &q.artist, q.duration_ms, q.source_url.as_deref())
+        .await?;
+    Ok(Json(json!(res)))
 }
 
 async fn cache_track_video(
@@ -954,6 +1171,7 @@ async fn delete_track(
 async fn stream_track(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<i64>,
+    Query(q): Query<TrackStreamQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let (auto_dl, data_saver) = {
@@ -962,7 +1180,7 @@ async fn stream_track(
     };
     let target = state
         .media
-        .resolve_track_audio_stream(id, auto_dl, data_saver)
+        .resolve_track_audio_stream_opts(id, auto_dl, data_saver, q.recover)
         .await?;
     let first_try = stream_target(&state, &headers, target).await;
     let need_retry = match &first_try {
@@ -984,9 +1202,25 @@ async fn stream_track(
         }
         let fresh = state
             .media
-            .resolve_track_audio_stream(id, auto_dl, data_saver)
+            .resolve_track_audio_stream_opts(id, auto_dl, data_saver, false)
             .await?;
-        return stream_target(&state, &headers, fresh).await;
+        let second_try = stream_target(&state, &headers, fresh).await;
+        let need_recover = match &second_try {
+            Ok(resp) => {
+                resp.status() == StatusCode::FORBIDDEN
+                    || resp.status() == StatusCode::GONE
+                    || resp.status().is_server_error()
+            }
+            Err(_) => true,
+        };
+        if need_recover && !q.recover {
+            let recovered = state
+                .media
+                .resolve_track_audio_stream_opts(id, auto_dl, data_saver, true)
+                .await?;
+            return stream_target(&state, &headers, recovered).await;
+        }
+        return second_try;
     }
     first_try
 }
@@ -1769,6 +2003,7 @@ async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Value>,
 
     Ok(Json(json!({
         "version": crate::config::APP_VERSION,
+        "platform": if cfg!(windows) { "windows" } else { std::env::consts::OS },
         "auto_download": s.auto_download,
         "data_saver": s.data_saver,
         "video_bg_mode": s.video_bg_mode,
@@ -1779,6 +2014,10 @@ async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Value>,
         "custom_bg_url": custom_bg_url,
         "autostart": s.autostart,
         "minimize_to_tray": s.minimize_to_tray,
+        "download_format": s.download_format,
+        "export_to_music": s.export_to_music,
+        "auto_cache_frequent": s.auto_cache_frequent,
+        "music_dir": user_music_export_dir(&state.paths).to_string_lossy().to_string(),
         "video_cache_mb": ((video_cache_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
         "audio_cache_mb": ((audio_cache_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
     })))
@@ -1816,6 +2055,18 @@ async fn update_settings(
     }
     if let Some(v) = payload.minimize_to_tray {
         s.minimize_to_tray = v;
+    }
+    if let Some(v) = payload.download_format {
+        let low = v.trim().to_lowercase();
+        if matches!(low.as_str(), "mp3" | "flac" | "original") {
+            s.download_format = low;
+        }
+    }
+    if let Some(v) = payload.export_to_music {
+        s.export_to_music = v;
+    }
+    if let Some(v) = payload.auto_cache_frequent {
+        s.auto_cache_frequent = v;
     }
     state.paths.save_settings(&s)?;
     drop(s);
@@ -2025,6 +2276,16 @@ async fn repair_covers_endpoint(State(state): State<Arc<AppState>>) -> Result<Js
         let _ = state.paths.save_settings(&s);
     }
     Ok(Json(json!({ "ok": true, "repaired": repaired })))
+}
+
+async fn open_music_folder(State(state): State<Arc<AppState>>) -> Result<Json<Value>, AppError> {
+    let dir = user_music_export_dir(&state.paths);
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    }
+    Ok(Json(json!({ "ok": true, "path": dir.to_string_lossy().to_string() })))
 }
 
 fn parse_semver(raw: &str) -> (u64, u64, u64) {

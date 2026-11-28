@@ -202,7 +202,7 @@ class LocalHttpServer(
                         JSONObject()
                             .put("ok", true)
                             .put("app", "AmorikFM")
-                            .put("version", "2.1.4")
+                            .put("version", "2.1.5")
                             .put("ytdlp", true)
                             .put("ffmpeg", true)
                             .put("track_count", tracks.length())
@@ -355,6 +355,10 @@ class LocalHttpServer(
                 p.matches(Regex("^/api/tracks/\\d+$")) -> {
                     val id = p.substringAfterLast("/").toLong()
                     when (req.method) {
+                        "GET" -> {
+                            val tr = db.getTrack(id) ?: return sendErr(out, 404, "Трек не найден")
+                            sendJson(out, 200, tr)
+                        }
                         "PATCH" -> {
                             val b = JSONObject(String(req.body, Charsets.UTF_8))
                             val upd = db.updateTrackMeta(
@@ -386,12 +390,68 @@ class LocalHttpServer(
                 p.matches(Regex("^/api/tracks/\\d+/play$")) && req.method == "POST" -> {
                     val id = p.split("/")[3].toLong()
                     val tr = db.incrementPlayCount(id) ?: return sendErr(out, 404, "Трек не найден")
+                    val s = settings.load()
+                    if (s.optBoolean("auto_cache_frequent", true) && tr.optLong("play_count", 0L) >= 3L && !tr.optBoolean("is_cached", false)) {
+                        pool.execute { runCatching { media.cacheTrackAudio(id) } }
+                    }
                     sendJson(out, 200, tr)
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/prepare$")) && req.method == "POST" -> {
+                    val id = p.split("/")[3].toLong()
+                    val ds = settings.load().optBoolean("data_saver", false)
+                    media.resolveTrackAudioStream(id, false, ds, false)
+                    sendJson(out, 200, JSONObject().put("ok", true).put("track", db.getTrack(id) ?: JSONObject.NULL))
                 }
 
                 p.matches(Regex("^/api/tracks/\\d+/cache$")) && req.method == "POST" -> {
                     val id = p.split("/")[3].toLong()
-                    sendJson(out, 200, media.cacheTrackAudio(id))
+                    val b = if (req.body.isNotEmpty()) runCatching { JSONObject(String(req.body, Charsets.UTF_8)) }.getOrNull() else null
+                    val fmt = b?.optString("format", "")?.takeIf { it.isNotBlank() } ?: req.query["format"]
+                    val exp = if (b != null && b.has("export_music")) b.getBoolean("export_music") else null
+                    sendJson(out, 200, media.cacheTrackAudio(id, fmt, exp))
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/export-music$")) && req.method == "POST" -> {
+                    val id = p.split("/")[3].toLong()
+                    val b = if (req.body.isNotEmpty()) runCatching { JSONObject(String(req.body, Charsets.UTF_8)) }.getOrNull() else null
+                    val fmt = b?.optString("format", "")?.takeIf { it.isNotBlank() }
+                    val tr = media.cacheTrackAudio(id, fmt, true)
+                    val af = tr.optString("audio_file", "")
+                    val file = if (af.isNotEmpty()) File(settings.audioDir, af) else null
+                    val fname = if (file != null) media.sanitizeTrackFilename(tr.optString("artist", ""), tr.optString("title", "Track"), file.extension.ifEmpty { "mp3" }) else ""
+                    sendJson(out, 200, JSONObject().put("ok", true).put("track", tr).put("file_name", fname).put("file_path", "Music/AmorikFM/$fname"))
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/download-file$")) && req.method == "GET" -> {
+                    val id = p.split("/")[3].toLong()
+                    val fmt = req.query["format"]
+                    val tr = media.cacheTrackAudio(id, fmt, null)
+                    val af = tr.optString("audio_file", "")
+                    if (af.isBlank()) return sendErr(out, 404, "Файл не найден")
+                    val f = File(settings.audioDir, af)
+                    if (!f.isFile) return sendErr(out, 404, "Файл не найден")
+                    val ext = f.extension.ifEmpty { "mp3" }
+                    val safeName = media.sanitizeTrackFilename(tr.optString("artist", ""), tr.optString("title", "Track"), ext)
+                    val encoded = java.net.URLEncoder.encode(safeName, "UTF-8").replace("+", "%20")
+                    val bytes = f.readBytes()
+                    val hdr = "HTTP/1.1 200 OK\r\nContent-Type: ${media.mimeForFile(f)}\r\nContent-Disposition: attachment; filename=\"track.$ext\"; filename*=UTF-8''$encoded\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    out.write(hdr.toByteArray(Charsets.US_ASCII))
+                    out.write(bytes)
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/lyrics$")) -> {
+                    val id = p.split("/")[3].toLong()
+                    if (req.method == "GET") {
+                        val refresh = req.query["refresh"] == "1" || req.query["refresh"] == "true"
+                        sendJson(out, 200, media.getOrFetchTrackLyrics(id, refresh))
+                    } else if (req.method == "POST") {
+                        val b = JSONObject(String(req.body, Charsets.UTF_8))
+                        val pl = if (b.has("lyrics") && !b.isNull("lyrics")) b.optString("lyrics") else null
+                        val syn = if (b.has("synced_lyrics") && !b.isNull("synced_lyrics")) b.optString("synced_lyrics") else null
+                        val upd = db.saveTrackLyrics(id, pl, syn) ?: return sendErr(out, 404, "Трек не найден")
+                        sendJson(out, 200, upd)
+                    } else sendErr(out, 405, "Method not allowed")
                 }
 
                 p.matches(Regex("^/api/tracks/\\d+/cache-video$")) && req.method == "POST" -> {
@@ -427,11 +487,13 @@ class LocalHttpServer(
                     val s = settings.load()
                     val autoDl = s.optBoolean("auto_download", false)
                     val ds = s.optBoolean("data_saver", false)
+                    val forceRecover = req.query["recover"] == "1" || req.query["recover"] == "true"
                     streamWithRetry(
                         out,
                         req.headers["range"],
-                        resolveFn = { media.resolveTrackAudioStream(id, autoDl, ds) },
-                        invalidateFn = { media.invalidateAudioCache(id, null, ds) }
+                        resolveFn = { media.resolveTrackAudioStream(id, autoDl, ds, forceRecover) },
+                        invalidateFn = { media.invalidateAudioCache(id, null, ds) },
+                        recoverFn = { media.resolveTrackAudioStream(id, autoDl, ds, true) }
                     )
                 }
 
@@ -565,6 +627,14 @@ class LocalHttpServer(
                     val url = req.query["url"] ?: return sendErr(out, 400, "Missing url")
                     val (file, mime) = media.ensurePreviewAudio(url)
                     streamTarget(out, req.headers["range"], StreamTarget.LocalFile(file, mime))
+                }
+
+                p == "/api/media/lyrics" && req.method == "GET" -> {
+                    val t = req.query["title"] ?: return sendErr(out, 400, "Missing title")
+                    val a = req.query["artist"] ?: ""
+                    val d = req.query["duration_ms"]?.toLongOrNull() ?: 0L
+                    val su = req.query["source_url"]
+                    sendJson(out, 200, media.lookupExternalLyrics(t, a, d, su))
                 }
 
                 p == "/api/media/stream-external" -> {
@@ -1034,7 +1104,8 @@ class LocalHttpServer(
         out: OutputStream,
         rangeHeader: String?,
         resolveFn: () -> StreamTarget,
-        invalidateFn: () -> Unit
+        invalidateFn: () -> Unit,
+        recoverFn: (() -> StreamTarget)? = null
     ) {
         val first = resolveFn()
         if (first is StreamTarget.LocalFile) {
@@ -1052,8 +1123,24 @@ class LocalHttpServer(
                 return
             }
             val t2 = second as StreamTarget.Remote
-            executeRemoteStream(t2, rangeHeader).use { resp2 ->
-                writeRemoteResponse(resp2, t2.info.mime, out)
+            val resp2 = runCatching { executeRemoteStream(t2, rangeHeader) }.getOrNull()
+            if ((resp2 == null || resp2.code == 403 || resp2.code == 410 || resp2.code >= 500) && recoverFn != null) {
+                runCatching { resp2?.close() }
+                val recovered = recoverFn()
+                if (recovered is StreamTarget.LocalFile) {
+                    streamTarget(out, rangeHeader, recovered)
+                    return
+                }
+                val t3 = recovered as StreamTarget.Remote
+                executeRemoteStream(t3, rangeHeader).use { resp3 ->
+                    writeRemoteResponse(resp3, t3.info.mime, out)
+                }
+                return
+            }
+            if (resp2 != null) {
+                resp2.use { r -> writeRemoteResponse(r, t2.info.mime, out) }
+            } else {
+                executeRemoteStream(t2, rangeHeader).use { r -> writeRemoteResponse(r, t2.info.mime, out) }
             }
             return
         }
@@ -1061,10 +1148,26 @@ class LocalHttpServer(
     }
 
     private fun executeRemoteStream(target: StreamTarget.Remote, rangeHeader: String?): okhttp3.Response {
+        val sc = OkHttpDownloader.getInstance().streamClient
+        var reqRange = rangeHeader
+        if ("googlevideo.com" in target.info.url && !rangeHeader.isNullOrBlank() && rangeHeader.trim().endsWith("-")) {
+            val start = rangeHeader.trim().removePrefix("bytes=").removeSuffix("-").toLongOrNull()
+            if (start != null) {
+                reqRange = "bytes=$start-${start + 6L * 1024L * 1024L - 1L}"
+            }
+        }
         val rb = Request.Builder().url(target.info.url)
         target.info.headers.forEach { (k, v) -> rb.header(k, v) }
-        if (!rangeHeader.isNullOrBlank()) rb.header("Range", rangeHeader)
-        return OkHttpDownloader.getInstance().client.newCall(rb.build()).execute()
+        if (!reqRange.isNullOrBlank()) rb.header("Range", reqRange)
+        val resp = sc.newCall(rb.build()).execute()
+        if (resp.code == 416 && reqRange != rangeHeader) {
+            resp.close()
+            val retryRb = Request.Builder().url(target.info.url)
+            target.info.headers.forEach { (k, v) -> retryRb.header(k, v) }
+            if (!rangeHeader.isNullOrBlank()) retryRb.header("Range", rangeHeader)
+            return sc.newCall(retryRb.build()).execute()
+        }
+        return resp
     }
 
     private fun writeRemoteResponse(resp: okhttp3.Response, mime: String, out: OutputStream) {
@@ -1097,7 +1200,7 @@ class LocalHttpServer(
     }
 
     private fun checkGithubUpdate(): JSONObject {
-        val curVer = "2.1.4"
+        val curVer = "2.1.5"
         val client = OkHttpDownloader.getInstance().client
         runCatching {
             val req = Request.Builder()
@@ -1166,7 +1269,7 @@ class LocalHttpServer(
         val dlClient = OkHttpDownloader.getInstance().client.newBuilder()
             .readTimeout(180, TimeUnit.SECONDS)
             .build()
-        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.4").build()
+        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.5").build()
         dlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Ошибка скачивания APK (HTTP ${resp.code})")
             resp.body?.byteStream()?.use { inp ->
@@ -1262,7 +1365,7 @@ class LocalHttpServer(
     }
 
     private fun sendBytes(out: OutputStream, code: Int, mime: String, bytes: ByteArray) {
-        val hdr = "HTTP/1.1 $code OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        val hdr = "HTTP/1.1 $code OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         out.write(hdr.toByteArray(Charsets.US_ASCII))
         out.write(bytes)
     }

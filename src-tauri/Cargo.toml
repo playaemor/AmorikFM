@@ -10,5 +10,6 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 spotik-core = { path = "../crates/spotik-core" }
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
 tokio = { version = "1", features = ["full"] }
 url = "2"

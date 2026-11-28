@@ -1,9 +1,9 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
-use spotik_core::config::AppPaths;
+use spotik_core::config::{AppPaths, AppSettings};
 use spotik_core::db::BulkTrackInsert;
-use spotik_core::media::{classify_url, parse_import_text, score_candidate, MediaEntry};
+use spotik_core::media::{classify_url, parse_import_text, sanitize_track_filename, score_candidate, MediaEntry};
 use spotik_core::{build_router, AppState};
 use std::fs;
 use tempfile::TempDir;
@@ -423,4 +423,215 @@ async fn test_yandex_url_classification_and_bulk_large_playlist_import() {
     assert_eq!(pl_tracks.len(), 2500);
     assert_eq!(pl_tracks[0].title, "Track #0");
     assert_eq!(pl_tracks[2499].title, "Track #2499");
+}
+
+#[tokio::test]
+async fn test_v215_settings_compat_playlist_count_lyrics_and_scoring() {
+    // 1. Legacy AppSettings JSON missing new v2.1.5 fields deserializes cleanly with defaults
+    let legacy: AppSettings = serde_json::from_str(r#"{"theme":"obsidian","auto_download":false}"#).unwrap();
+    assert_eq!(legacy.download_format, "mp3");
+    assert!(legacy.export_to_music);
+    assert!(legacy.auto_cache_frequent);
+
+    // 2. Sanitized track export filenames preserve Cyrillic and strip invalid path chars
+    assert_eq!(
+        sanitize_track_filename("Miyagi & Эндшпиль", "Kosandra / Remix?", "mp3"),
+        "Miyagi & Эндшпиль - Kosandra _ Remix_.mp3"
+    );
+
+    // 3. Scoring avoids live & wordless/instrumental variants unless explicitly requested
+    let studio = MediaEntry {
+        platform: "youtube".into(),
+        source_id: "s1".into(),
+        source_url: Some("https://www.youtube.com/watch?v=s1".into()),
+        source_title: "Miyagi - Kosandra (Official Audio)".into(),
+        title: "Kosandra".into(),
+        artist: "Miyagi".into(),
+        uploader: "Miyagi - Topic".into(),
+        duration_ms: 215_000,
+        thumbnail: None,
+        spotify_id: None,
+        view_count: 1000,
+        description: "Provided to YouTube".into(),
+    };
+    let live = MediaEntry {
+        source_id: "l1".into(),
+        source_title: "Miyagi - Kosandra (Live at Stadium Concert 2024)".into(),
+        uploader: "Concert TV".into(),
+        description: String::new(),
+        ..studio.clone()
+    };
+    let wordless = MediaEntry {
+        source_id: "w1".into(),
+        source_title: "Miyagi - Kosandra (Instrumental Без слов Karaoke)".into(),
+        uploader: "Beats".into(),
+        description: String::new(),
+        ..studio.clone()
+    };
+    assert!(score_candidate("Miyagi", "Kosandra", 215_000, &studio) > score_candidate("Miyagi", "Kosandra", 215_000, &live));
+    assert!(score_candidate("Miyagi", "Kosandra", 215_000, &studio) > score_candidate("Miyagi", "Kosandra", 215_000, &wordless));
+
+    // When the requested song itself asks for Live, it shouldn't lose to an unrelated Instrumental
+    assert!(score_candidate("Miyagi", "Kosandra Live", 215_000, &live) > score_candidate("Miyagi", "Kosandra Live", 215_000, &wordless));
+
+    // Long 1+ hour mix candidate tolerance (6% tolerance)
+    let hour_mix = MediaEntry {
+        duration_ms: 3_780_000, // 63 min vs 60 min (5% diff <= 6%)
+        ..studio.clone()
+    };
+    assert!(score_candidate("Miyagi", "Kosandra", 3_600_000, &hour_mix) > 0.0);
+
+    // 4. Isolated app: settings PUT, playlist remove & delete track count updates, source canonicalization & lyrics
+    let (_dir, app) = setup_isolated_app();
+
+    let pl_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/playlists")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"Test Mix","description":"","author":"Me"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pl_resp.status(), StatusCode::OK);
+    let pl: Value = serde_json::from_slice(&axum::body::to_bytes(pl_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let pl_id = pl["id"].as_i64().unwrap();
+
+    // Update new settings fields
+    let s_resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"download_format":"flac","export_to_music":false,"auto_cache_frequent":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s_resp.status(), StatusCode::OK);
+    let s_val: Value = serde_json::from_slice(&axum::body::to_bytes(s_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(s_val["download_format"], "flac");
+    assert_eq!(s_val["export_to_music"], false);
+    assert_eq!(s_val["auto_cache_frequent"], true);
+
+    // Add 2 tracks to playlist (even with stale source_type mismatch check!)
+    let add_one = |url: &str, plat: &str, title: &str| {
+        let app_c = app.clone();
+        let body_str = json!({
+            "platform": plat,
+            "source_url": url,
+            "title": title,
+            "artist": "Artist",
+            "duration_ms": 180_000,
+            "auto_cache": false
+        })
+        .to_string();
+        async move {
+            let r = app_c
+                .oneshot(
+                    Request::post(format!("/api/playlists/{pl_id}/tracks"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body_str))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+            v["track"].clone()
+        }
+    };
+
+    // Intentionally supply platform="soundcloud" with a YouTube watch URL -> must canonicalize to youtube!
+    let t1 = add_one("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "soundcloud", "YT Canonical").await;
+    assert_eq!(t1["source_type"], "youtube");
+    let t1_id = t1["id"].as_i64().unwrap();
+
+    let t2 = add_one("https://soundcloud.com/artist/track-2", "soundcloud", "SC Track").await;
+    let t2_id = t2["id"].as_i64().unwrap();
+
+    // Verify playlist track_count == 2
+    let list1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone().oneshot(Request::get("/api/playlists").body(Body::empty()).unwrap()).await.unwrap().into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let pl_entry1 = list1.as_array().unwrap().iter().find(|p| p["id"] == pl_id).unwrap();
+    assert_eq!(pl_entry1["track_count"], 2);
+
+    // Save custom LRC lyrics on track 1 & fetch back
+    let lyr_save = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/tracks/{t1_id}/lyrics"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"plain_lyrics":"Line 1\nLine 2","synced_lyrics":"[00:05.00] Line 1\n[00:10.00] Line 2"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lyr_save.status(), StatusCode::OK);
+
+    let lyr_get: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone().oneshot(Request::get(format!("/api/tracks/{t1_id}/lyrics")).body(Body::empty()).unwrap()).await.unwrap().into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(lyr_get["synced_lyrics"], "[00:05.00] Line 1\n[00:10.00] Line 2");
+
+    // Remove track 2 from playlist -> track_count must drop immediately to 1 in BOTH /api/playlists and /api/playlists/{id}
+    let rm_resp = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/playlists/{pl_id}/tracks/{t2_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rm_resp.status(), StatusCode::OK);
+
+    let list2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone().oneshot(Request::get("/api/playlists").body(Body::empty()).unwrap()).await.unwrap().into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let pl_entry2 = list2.as_array().unwrap().iter().find(|p| p["id"] == pl_id).unwrap();
+    assert_eq!(pl_entry2["track_count"], 1);
+
+    // Delete track 1 from library -> playlist track_count must immediately become 0
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/tracks/{t1_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let pl_after_del: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone().oneshot(Request::get(format!("/api/playlists/{pl_id}")).body(Body::empty()).unwrap()).await.unwrap().into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pl_after_del["track_count"], 0);
 }

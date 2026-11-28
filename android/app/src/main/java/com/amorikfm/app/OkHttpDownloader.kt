@@ -11,7 +11,8 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class OkHttpDownloader private constructor(
-    val client: OkHttpClient
+    val client: OkHttpClient,
+    val streamClient: OkHttpClient
 ) : Downloader() {
 
     companion object {
@@ -26,7 +27,12 @@ class OkHttpDownloader private constructor(
                 instance ?: OkHttpDownloader(
                     OkHttpClient.Builder()
                         .connectTimeout(25, TimeUnit.SECONDS)
-                        .readTimeout(30, TimeUnit.SECONDS)
+                        .readTimeout(45, TimeUnit.SECONDS)
+                        .followRedirects(true)
+                        .build(),
+                    OkHttpClient.Builder()
+                        .connectTimeout(25, TimeUnit.SECONDS)
+                        .readTimeout(120, TimeUnit.SECONDS)
                         .followRedirects(true)
                         .build()
                 ).also { instance = it }

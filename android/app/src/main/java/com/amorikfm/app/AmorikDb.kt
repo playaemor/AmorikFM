@@ -60,7 +60,9 @@ class AmorikDb(
                 is_liked INTEGER NOT NULL DEFAULT 0,
                 play_count INTEGER NOT NULL DEFAULT 0,
                 last_played_at TEXT,
-                added_at TEXT NOT NULL
+                added_at TEXT NOT NULL,
+                lyrics TEXT,
+                lyrics_synced TEXT
             )
             """.trimIndent()
         )
@@ -101,6 +103,8 @@ class AmorikDb(
         if ("video_file" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN video_file TEXT")
         if ("video_has_clip" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN video_has_clip INTEGER")
         if ("spotify_uri" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN spotify_uri TEXT")
+        if ("lyrics" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN lyrics TEXT")
+        if ("lyrics_synced" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN lyrics_synced TEXT")
 
         val plCols = mutableSetOf<String>()
         db.rawQuery("PRAGMA table_info(playlists)", null).use { c ->
@@ -193,29 +197,46 @@ class AmorikDb(
         }
     }
 
+    private fun canonicalSourceType(rawSource: String, srcUrl: String?): String {
+        val low = (srcUrl ?: "").trim().lowercase()
+        return when {
+            "soundcloud.com" in low || "sndcdn.com" in low -> "soundcloud"
+            "youtube.com" in low || "youtu.be" in low -> "youtube"
+            "music.yandex." in low -> "yandex_import"
+            "bandcamp.com" in low -> "bandcamp"
+            else -> rawSource
+        }
+    }
+
     private fun trackFromCursor(c: Cursor, posCol: Boolean = false): JSONObject {
         val id = c.getLong(c.getColumnIndexOrThrow("id"))
         val af = c.getString(c.getColumnIndexOrThrow("audio_file"))
         val vf = c.getString(c.getColumnIndexOrThrow("video_file"))
         val cf = c.getString(c.getColumnIndexOrThrow("cover_file"))
         val cru = c.getString(c.getColumnIndexOrThrow("cover_remote_url"))
+        val rawSrcUrl = c.getStringOrNull("source_url")
+        val rawSrcType = c.getString(c.getColumnIndexOrThrow("source_type"))
+        val srcType = canonicalSourceType(rawSrcType, rawSrcUrl)
         val isCached = !af.isNullOrBlank() && File(settings.audioDir, af).isFile
-        val isVideoCached = !vf.isNullOrBlank() && File(settings.videoDir, vf).isFile
+        val isVideoCached = srcType == "youtube" && !vf.isNullOrBlank() && File(settings.videoDir, vf).isFile
         val coverUrl: Any = when {
             !cf.isNullOrBlank() && File(settings.coversDir, cf).isFile -> "/api/covers/$cf"
             !cru.isNullOrBlank() -> cru
             else -> JSONObject.NULL
         }
         val vhIdx = c.getColumnIndexOrThrow("video_has_clip")
-        val hasVideo: Any = if (c.isNull(vhIdx)) JSONObject.NULL else (c.getInt(vhIdx) == 1)
+        val hasVideo: Any = if (srcType != "youtube") false else if (c.isNull(vhIdx)) JSONObject.NULL else (c.getInt(vhIdx) == 1)
+        val lp = c.getStringOrNull("lyrics")
+        val ls = c.getStringOrNull("lyrics_synced")
+        val hasLyrics = !lp.isNullOrBlank() || !ls.isNullOrBlank()
 
         val obj = JSONObject()
             .put("id", id)
             .put("title", c.getString(c.getColumnIndexOrThrow("title")))
             .put("artist", c.getString(c.getColumnIndexOrThrow("artist")))
             .put("duration_ms", c.getLong(c.getColumnIndexOrThrow("duration_ms")))
-            .put("source_type", c.getString(c.getColumnIndexOrThrow("source_type")))
-            .put("source_url", c.getStringOrNull("source_url") ?: JSONObject.NULL)
+            .put("source_type", srcType)
+            .put("source_url", rawSrcUrl ?: JSONObject.NULL)
             .put("source_id", c.getStringOrNull("source_id") ?: JSONObject.NULL)
             .put("source_title", c.getStringOrNull("source_title") ?: JSONObject.NULL)
             .put("spotify_id", c.getStringOrNull("spotify_id") ?: JSONObject.NULL)
@@ -235,6 +256,7 @@ class AmorikDb(
             .put("play_count", c.getLong(c.getColumnIndexOrThrow("play_count")))
             .put("last_played_at", c.getStringOrNull("last_played_at") ?: JSONObject.NULL)
             .put("added_at", c.getString(c.getColumnIndexOrThrow("added_at")))
+            .put("has_lyrics", hasLyrics)
         if (posCol) {
             obj.put("position", c.getLong(c.getColumnIndexOrThrow("position")))
         }
@@ -572,7 +594,17 @@ class AmorikDb(
         clearVideo: Boolean = false
     ): JSONObject? {
         val cv = ContentValues()
-        if (sourceUrl != null) cv.put("source_url", sourceUrl)
+        if (sourceUrl != null) {
+            cv.put("source_url", sourceUrl)
+            val canon = canonicalSourceType("", sourceUrl)
+            if (canon.isNotBlank()) {
+                cv.put("source_type", canon)
+                if (canon != "youtube") {
+                    cv.putNull("video_file")
+                    cv.putNull("video_has_clip")
+                }
+            }
+        }
         if (sourceId != null) cv.put("source_id", sourceId)
         if (sourceTitle != null) cv.put("source_title", sourceTitle)
         if (coverFile != null) cv.put("cover_file", coverFile)
@@ -606,7 +638,36 @@ class AmorikDb(
 
     @Synchronized
     fun setTrackSourceType(id: Long, sourceType: String): JSONObject? {
-        val cv = ContentValues().apply { put("source_type", sourceType) }
+        val curUrl = getTrack(id)?.let { if (it.isNull("source_url")) null else it.optString("source_url") }
+        val finalType = canonicalSourceType(sourceType, curUrl)
+        val cv = ContentValues().apply {
+            put("source_type", finalType)
+            if (finalType != "youtube") {
+                putNull("video_file")
+                putNull("video_has_clip")
+            }
+        }
+        writableDatabase.update("tracks", cv, "id = ?", arrayOf(id.toString()))
+        return getTrack(id)
+    }
+
+    @Synchronized
+    fun getTrackLyrics(id: Long): Pair<String?, String?>? {
+        readableDatabase.rawQuery("SELECT lyrics, lyrics_synced FROM tracks WHERE id = ?", arrayOf(id.toString())).use { c ->
+            if (!c.moveToFirst()) return null
+            val p = if (c.isNull(0)) null else c.getString(0)
+            val s = if (c.isNull(1)) null else c.getString(1)
+            return p to s
+        }
+    }
+
+    @Synchronized
+    fun saveTrackLyrics(id: Long, plain: String?, synced: String?): JSONObject? {
+        val cv = ContentValues()
+        val cleanPlain = plain?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanSync = synced?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanPlain != null) cv.put("lyrics", cleanPlain) else cv.putNull("lyrics")
+        if (cleanSync != null) cv.put("lyrics_synced", cleanSync) else cv.putNull("lyrics_synced")
         writableDatabase.update("tracks", cv, "id = ?", arrayOf(id.toString()))
         return getTrack(id)
     }
@@ -654,6 +715,7 @@ class AmorikDb(
             if (vf.isNotEmpty() && !cur.isNull("video_file")) File(settings.videoDir, vf).delete()
             if (cf == "tr_$id.jpg" && !cur.isNull("cover_file")) File(settings.coversDir, cf).delete()
         }
+        writableDatabase.delete("playlist_tracks", "track_id = ?", arrayOf(id.toString()))
         return writableDatabase.delete("tracks", "id = ?", arrayOf(id.toString())) > 0
     }
 

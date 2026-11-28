@@ -43,7 +43,11 @@
         </button>
         <button class="nav-item" data-nav="discover" id="navDiscoverBtn">
           <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l4.74 4.73a1 1 0 0 0 1.42-1.42l-4.73-4.74A7.5 7.5 0 0 0 10.5 3zm-5.5 7.5a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0z"/></svg>
-          <span>Поиск и импорт</span>
+          <span>Поиск</span>
+        </button>
+        <button class="nav-item" data-nav="import" id="navImportBtn">
+          <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+          <span>Импорт</span>
         </button>
         <button class="nav-item" data-nav="liked" id="navLikedBtn">
           <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
@@ -93,9 +97,9 @@
             <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>
             <span id="transferBtnLabel">Перенос</span>
           </button>
-          <button class="pill-cta desktop-only" id="quickAddMediaBtn">
-            <svg viewBox="0 0 24 24" width="15" height="15"><path fill="currentColor" d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
-            <span>Добавить</span>
+          <button class="pill-cta" id="quickAddMediaBtn" title="Импорт по ссылке или списку">
+            <svg viewBox="0 0 24 24" width="15" height="15"><path fill="currentColor" d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+            <span>Импорт</span>
           </button>
         </div>
       </header>
@@ -171,6 +175,9 @@
       </div>
 
       <div class="player-right">
+        <button id="lyricsToggleBtn" class="ctrl-btn" title="Текст песни">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M4 5h16v2H4zm0 4h11v2H4zm0 4h16v2H4zm0 4h9v2H4zm13.5 2l2.5-5 2.5 5h-5z"/></svg>
+        </button>
         <button id="videoBgQuickBtn" class="ctrl-btn" title="Видеофон">
           <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11l-4 4z"/></svg>
         </button>
@@ -199,9 +206,9 @@
         <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l4.74 4.73a1 1 0 0 0 1.42-1.42l-4.73-4.74A7.5 7.5 0 0 0 10.5 3zm-5.5 7.5a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0z"/></svg>
         <span>Поиск</span>
       </button>
-      <button class="mobile-nav-btn" data-mnav="liked">
-        <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
-        <span>Любимое</span>
+      <button class="mobile-nav-btn" data-mnav="import">
+        <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+        <span>Импорт</span>
       </button>
       <button class="mobile-nav-btn" data-mnav="playlists">
         <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M4 6h16v2H4zm0 5h16v2H4zm0 5h10v2H4z"/></svg>
@@ -213,20 +220,26 @@
   <!-- Mobile Full-Screen Now Playing Sheet -->
   <div id="mobilePlayerSheet" class="mobile-sheet hidden">
     <div class="mobile-sheet-top">
-      <button class="icon-btn" id="closeMobileSheetBtn">⌄</button>
+      <button class="icon-btn mobile-sheet-back-btn" id="closeMobileSheetBtn" title="Свернуть">
+        <svg viewBox="0 0 24 24" width="28" height="28"><path fill="currentColor" d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
+      </button>
       <span class="mobile-sheet-label">Сейчас играет</span>
-      <div style="display:flex;align-items:center;gap:4px">
-        <button class="icon-btn" id="mobileSheetAddPlBtn" title="Добавить в плейлист">
-          <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
+      <div style="display:flex;align-items:center;gap:6px">
+        <button class="icon-btn mobile-sheet-top-btn" id="mobileSheetLyricsBtn" title="Текст песни">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M4 5h16v2H4zm0 4h11v2H4zm0 4h16v2H4zm0 4h10v2H4z"/></svg>
         </button>
-        <button class="icon-btn" id="mobileSheetLikeBtn">
-          <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+        <button class="icon-btn mobile-sheet-top-btn" id="mobileSheetAddPlBtn" title="Добавить в плейлист">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
+        </button>
+        <button class="icon-btn mobile-sheet-top-btn" id="mobileSheetLikeBtn" title="Нравится">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
         </button>
       </div>
     </div>
-    <div class="mobile-sheet-cover-wrap">
+    <div class="mobile-sheet-cover-wrap" id="mobileSheetCoverWrap">
       <img id="mobileSheetCover" src="" alt="" />
     </div>
+    <div class="mobile-lyrics-panel hidden" id="mobileLyricsPanel"></div>
     <div class="mobile-sheet-meta">
       <h2 id="mobileSheetTitle">—</h2>
       <p id="mobileSheetArtist">—</p>
@@ -239,11 +252,22 @@
       </div>
     </div>
     <div class="mobile-sheet-controls">
-      <button id="mShuffleBtn" class="ctrl-btn">⇄</button>
-      <button id="mPrevBtn" class="ctrl-btn">⏮</button>
-      <button id="mPlayBtn" class="big-play-btn">▶</button>
-      <button id="mNextBtn" class="ctrl-btn">⏭</button>
-      <button id="mRepeatBtn" class="ctrl-btn">↻</button>
+      <button id="mShuffleBtn" class="ctrl-btn mobile-ctrl-btn" title="Перемешать">
+        <svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg>
+      </button>
+      <button id="mPrevBtn" class="ctrl-btn mobile-ctrl-btn" title="Предыдущий">
+        <svg viewBox="0 0 24 24" width="32" height="32"><path fill="currentColor" d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+      </button>
+      <button id="mPlayBtn" class="big-play-btn mobile-big-play" title="Воспроизвести / Пауза">
+        <svg viewBox="0 0 24 24" width="32" height="32"><polygon fill="currentColor" points="6,4 20,12 6,20"/></svg>
+      </button>
+      <button id="mNextBtn" class="ctrl-btn mobile-ctrl-btn" title="Следующий">
+        <svg viewBox="0 0 24 24" width="32" height="32"><path fill="currentColor" d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+      </button>
+      <button id="mRepeatBtn" class="ctrl-btn mobile-ctrl-btn" title="Повтор">
+        <svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>
+        <span id="mRepeatOneBadge" class="repeat-one-dot hidden">1</span>
+      </button>
     </div>
   </div>
 

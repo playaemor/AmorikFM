@@ -33,9 +33,12 @@ android {
         applicationId = "com.amorikfm.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "2.1.4"
+        versionCode = 7
+        versionName = "2.1.5"
         multiDexEnabled = true
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     buildTypes {
@@ -82,4 +85,5 @@ dependencies {
     implementation("androidx.media:media:1.7.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
+    implementation("com.antonkarpenko:ffmpeg-kit-audio:2.3.0")
 }

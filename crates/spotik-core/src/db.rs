@@ -141,6 +141,7 @@ pub struct TrackDto {
     pub play_count: i64,
     pub last_played_at: Option<String>,
     pub added_at: String,
+    pub has_lyrics: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
 }
@@ -269,7 +270,9 @@ impl Database {
                 is_liked INTEGER DEFAULT 0,
                 play_count INTEGER DEFAULT 0,
                 last_played_at TEXT,
-                added_at TEXT NOT NULL
+                added_at TEXT NOT NULL,
+                lyrics TEXT,
+                lyrics_synced TEXT
             );
 
             CREATE TABLE IF NOT EXISTS playlist_tracks (
@@ -304,7 +307,7 @@ impl Database {
                 SELECT
                     p.id, p.name, p.description, p.author, p.cover_file, p.cover_remote_url,
                     p.spotify_id, p.is_pinned, p.created_at,
-                    COUNT(pt.track_id) AS track_count,
+                    COUNT(t.id) AS track_count,
                     COALESCE(SUM(t.duration_ms), 0) AS total_duration_ms
                 FROM playlists p
                 LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
@@ -817,7 +820,14 @@ impl Database {
     ) -> Result<Option<TrackDto>, AppError> {
         self.call(move |conn, paths| {
             if let Some(v) = source_url {
+                let canonical = canonical_source_type("", Some(&v));
                 conn.execute("UPDATE tracks SET source_url = ?1 WHERE id = ?2", params![v, track_id])?;
+                if !canonical.is_empty() {
+                    conn.execute("UPDATE tracks SET source_type = ?1 WHERE id = ?2", params![canonical, track_id])?;
+                    if canonical != "youtube" {
+                        conn.execute("UPDATE tracks SET video_file = NULL, has_video = NULL WHERE id = ?1", [track_id])?;
+                    }
+                }
             }
             if let Some(v) = source_id {
                 conn.execute("UPDATE tracks SET source_id = ?1 WHERE id = ?2", params![v, track_id])?;
@@ -869,11 +879,50 @@ impl Database {
 
     pub async fn set_track_source_type(&self, track_id: i64, source_type: String) -> Result<(), AppError> {
         self.call(move |conn, _| {
+            let src_url: Option<String> = conn
+                .query_row("SELECT source_url FROM tracks WHERE id = ?1", [track_id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let final_type = normalized_source_type(&source_type, src_url.as_deref());
             conn.execute(
                 "UPDATE tracks SET source_type = ?1 WHERE id = ?2",
-                params![source_type, track_id],
+                params![final_type, track_id],
             )?;
+            if final_type != "youtube" {
+                let _ = conn.execute("UPDATE tracks SET video_file = NULL, has_video = NULL WHERE id = ?1", [track_id]);
+            }
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_track_lyrics(&self, track_id: i64) -> Result<Option<(Option<String>, Option<String>)>, AppError> {
+        self.call(move |conn, _| {
+            conn.query_row(
+                "SELECT lyrics, lyrics_synced FROM tracks WHERE id = ?1",
+                [track_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(AppError::from)
+        })
+        .await
+    }
+
+    pub async fn save_track_lyrics(
+        &self,
+        track_id: i64,
+        lyrics: Option<String>,
+        lyrics_synced: Option<String>,
+    ) -> Result<Option<TrackDto>, AppError> {
+        self.call(move |conn, paths| {
+            let clean_plain = lyrics.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let clean_sync = lyrics_synced.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            conn.execute(
+                "UPDATE tracks SET lyrics = ?1, lyrics_synced = ?2 WHERE id = ?3",
+                params![clean_plain, clean_sync, track_id],
+            )?;
+            get_track_sync(conn, paths, track_id)
         })
         .await
     }
@@ -884,6 +933,7 @@ impl Database {
             let Some(tr) = track else {
                 return Ok(false);
             };
+            conn.execute("DELETE FROM playlist_tracks WHERE track_id = ?1", [track_id])?;
             conn.execute("DELETE FROM tracks WHERE id = ?1", [track_id])?;
             if let Some(af) = tr.audio_file {
                 let _ = std::fs::remove_file(paths.audio_dir.join(af));
@@ -1132,6 +1182,12 @@ fn ensure_extra_columns(conn: &Connection) -> Result<(), AppError> {
     if !cols.contains("cover_remote_url") {
         conn.execute("ALTER TABLE tracks ADD COLUMN cover_remote_url TEXT", [])?;
     }
+    if !cols.contains("lyrics") {
+        conn.execute("ALTER TABLE tracks ADD COLUMN lyrics TEXT", [])?;
+    }
+    if !cols.contains("lyrics_synced") {
+        conn.execute("ALTER TABLE tracks ADD COLUMN lyrics_synced TEXT", [])?;
+    }
     drop(stmt);
 
     let mut pl_stmt = conn.prepare("PRAGMA table_info(playlists)")?;
@@ -1235,11 +1291,40 @@ fn seed_spotify_playlist(conn: &mut Connection, paths: &AppPaths) -> Result<(), 
     Ok(())
 }
 
+fn canonical_source_type(raw_source: &str, url: Option<&str>) -> String {
+    let low = url.unwrap_or("").trim().to_lowercase();
+    if low.contains("soundcloud.com") || low.contains("sndcdn.com") {
+        return "soundcloud".to_string();
+    }
+    if low.contains("youtube.com") || low.contains("youtu.be") {
+        return "youtube".to_string();
+    }
+    if low.contains("music.yandex.") {
+        return "yandex_import".to_string();
+    }
+    if low.contains("bandcamp.com") {
+        return "bandcamp".to_string();
+    }
+    raw_source.to_string()
+}
+
+fn normalized_source_type(raw_source: &str, url: Option<&str>) -> String {
+    let canonical = canonical_source_type(raw_source, url);
+    if !canonical.is_empty() {
+        canonical
+    } else {
+        raw_source.to_string()
+    }
+}
+
 fn row_to_track(row: &Row<'_>, paths: &AppPaths, position: Option<i64>) -> TrackDto {
     let id: i64 = row.get("id").unwrap_or(0);
     let cover_file: Option<String> = row.get("cover_file").unwrap_or(None);
     let audio_file: Option<String> = row.get("audio_file").unwrap_or(None);
     let video_file: Option<String> = row.get("video_file").unwrap_or(None);
+    let source_url: Option<String> = row.get("source_url").unwrap_or(None);
+    let raw_source_type: String = row.get("source_type").unwrap_or_default();
+    let source_type = normalized_source_type(&raw_source_type, source_url.as_deref());
 
     let has_cover = cover_file
         .as_ref()
@@ -1249,22 +1334,34 @@ fn row_to_track(row: &Row<'_>, paths: &AppPaths, position: Option<i64>) -> Track
         .as_ref()
         .map(|f| is_nonempty(&paths.audio_dir.join(f)))
         .unwrap_or(false);
-    let valid_video = video_file
-        .as_ref()
-        .filter(|f| is_nonempty(&paths.video_dir.join(f)))
-        .cloned();
+    let valid_video = if source_type == "youtube" {
+        video_file
+            .as_ref()
+            .filter(|f| is_nonempty(&paths.video_dir.join(f)))
+            .cloned()
+    } else {
+        None
+    };
 
-    let has_video: Option<i64> = row.get("has_video").unwrap_or(None);
+    let has_video: Option<i64> = if source_type == "youtube" {
+        row.get("has_video").unwrap_or(None)
+    } else {
+        Some(0)
+    };
 
     let cover_remote_url: Option<String> = row.get("cover_remote_url").unwrap_or(None);
+    let lyrics_plain: Option<String> = row.get("lyrics").unwrap_or(None);
+    let lyrics_synced: Option<String> = row.get("lyrics_synced").unwrap_or(None);
+    let has_lyrics = lyrics_plain.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || lyrics_synced.as_deref().is_some_and(|s| !s.trim().is_empty());
 
     TrackDto {
         id,
         title: row.get("title").unwrap_or_default(),
         artist: row.get("artist").unwrap_or_default(),
         duration_ms: row.get::<_, Option<i64>>("duration_ms").unwrap_or(None).unwrap_or(0),
-        source_type: row.get("source_type").unwrap_or_default(),
-        source_url: row.get("source_url").unwrap_or(None),
+        source_type,
+        source_url,
         source_id: row.get("source_id").unwrap_or(None),
         source_title: row.get("source_title").unwrap_or(None),
         spotify_id: row.get("spotify_id").unwrap_or(None),
@@ -1288,6 +1385,7 @@ fn row_to_track(row: &Row<'_>, paths: &AppPaths, position: Option<i64>) -> Track
         play_count: row.get::<_, Option<i64>>("play_count").unwrap_or(None).unwrap_or(0),
         last_played_at: row.get("last_played_at").unwrap_or(None),
         added_at: row.get("added_at").unwrap_or_default(),
+        has_lyrics,
         position,
     }
 }

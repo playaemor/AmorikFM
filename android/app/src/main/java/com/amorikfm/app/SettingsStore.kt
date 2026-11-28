@@ -30,8 +30,10 @@ class SettingsStore(context: Context) {
                     .put("text_primary", "#f3f6fb")
             )
             .put("custom_bg_file", JSONObject.NULL)
-            .put("autostart", false)
             .put("cover_repair_v21", false)
+            .put("download_format", "mp3")
+            .put("export_to_music", true)
+            .put("auto_cache_frequent", true)
 
         if (settingsFile.isFile) {
             runCatching {
@@ -58,11 +60,17 @@ class SettingsStore(context: Context) {
         val cur = load()
         val keys = listOf(
             "auto_download", "data_saver", "video_bg_mode",
-            "glass_blur", "perf_mode", "theme", "custom_colors", "autostart", "cover_repair_v21"
+            "glass_blur", "perf_mode", "theme", "custom_colors", "cover_repair_v21",
+            "download_format", "export_to_music", "auto_cache_frequent"
         )
         for (k in keys) {
             if (patch.has(k) && !patch.isNull(k)) {
-                cur.put(k, patch.get(k))
+                if (k == "download_format") {
+                    val fmt = patch.optString(k, "mp3").lowercase()
+                    if (fmt in setOf("mp3", "flac", "original")) cur.put(k, fmt)
+                } else {
+                    cur.put(k, patch.get(k))
+                }
             }
         }
         save(cur)
@@ -76,7 +84,8 @@ class SettingsStore(context: Context) {
         val audioMb = ((dirBytes(audioDir) / (1024.0 * 1024.0)) * 10.0).toLong() / 10.0
         val videoMb = ((dirBytes(videoDir) / (1024.0 * 1024.0)) * 10.0).toLong() / 10.0
         return JSONObject()
-            .put("version", "2.1.4")
+            .put("version", "2.1.5")
+            .put("platform", "android")
             .put("auto_download", s.optBoolean("auto_download", false))
             .put("data_saver", s.optBoolean("data_saver", false))
             .put("video_bg_mode", s.optString("video_bg_mode", "auto"))
@@ -85,7 +94,10 @@ class SettingsStore(context: Context) {
             .put("theme", s.optString("theme", "amorik"))
             .put("custom_colors", s.optJSONObject("custom_colors") ?: JSONObject())
             .put("custom_bg_url", if (bgValid) "/api/covers/$bgFile" else JSONObject.NULL)
-            .put("autostart", s.optBoolean("autostart", false))
+            .put("download_format", s.optString("download_format", "mp3"))
+            .put("export_to_music", s.optBoolean("export_to_music", true))
+            .put("auto_cache_frequent", s.optBoolean("auto_cache_frequent", true))
+            .put("music_dir", "Music/AmorikFM")
             .put("video_cache_mb", videoMb)
             .put("audio_cache_mb", audioMb)
     }

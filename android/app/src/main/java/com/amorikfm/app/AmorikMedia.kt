@@ -1,6 +1,13 @@
 package com.amorikfm.app
 
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import com.antonkarpenko.ffmpegkit.FFmpegKit
+import com.antonkarpenko.ffmpegkit.ReturnCode
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -72,6 +79,7 @@ class AmorikMedia(
     private val db: AmorikDb
 ) {
     private val http = OkHttpDownloader.getInstance().client
+    private val streamHttp = OkHttpDownloader.getInstance().streamClient
     private val streamCache = ConcurrentHashMap<String, RemoteStreamInfo>()
     private val trackLocks = ConcurrentHashMap<String, Any>()
 
@@ -131,7 +139,7 @@ class AmorikMedia(
         }
         val perPlat = if (platforms.size > 1) (limit / 2).coerceAtLeast(4) else limit
         if (platforms.size == 1) {
-            return searchPlatform(platforms[0], q, page, perPlat).take(limit)
+            return reorderSearchResults(searchPlatform(platforms[0], q, page, perPlat), q).take(limit)
         }
         val results = ConcurrentHashMap<String, List<MediaItem>>()
         val latch = CountDownLatch(platforms.size)
@@ -151,7 +159,7 @@ class AmorikMedia(
         for (plat in platforms) {
             results[plat]?.let { combined.addAll(it) }
         }
-        return combined.take(limit)
+        return reorderSearchResults(combined, q).take(limit)
     }
 
     private fun searchPlatform(plat: String, q: String, page: Int, count: Int): List<MediaItem> {
@@ -174,8 +182,20 @@ class AmorikMedia(
     fun resolveBestMatch(title: String, artist: String, expectedMs: Long): MediaItem? {
         val q = "$artist - $title".trim().trimStart('-').trim()
         if (q.isEmpty()) return null
-        val candidates = searchMedia(q, "all", 1, 8)
-        return candidates.maxByOrNull { scoreCandidate(it, title, artist, expectedMs) }
+        val ytCands = searchMedia(q, "youtube", 1, 8)
+        var best = ytCands.maxByOrNull { scoreCandidate(it, title, artist, expectedMs) }
+        var bestScore = best?.let { scoreCandidate(it, title, artist, expectedMs) } ?: -9999.0
+        if (best == null || bestScore < 45.0) {
+            val scCands = searchMedia("$artist $title".trim(), "soundcloud", 1, 4)
+            for (sc in scCands) {
+                val s = scoreCandidate(sc, title, artist, expectedMs)
+                if (s > bestScore) {
+                    bestScore = s
+                    best = sc
+                }
+            }
+        }
+        return best
     }
 
     fun discoveryFeed(category: String, platform: String, page: Int, seeds: List<String>): List<MediaItem> {
@@ -385,7 +405,7 @@ class AmorikMedia(
             .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.4").build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.5").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
@@ -517,7 +537,7 @@ class AmorikMedia(
         val req = Request.Builder()
             .url("https://api-partner.spotify.com/pathfinder/v2/query")
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", "AmorikFM/2.1.4")
+            .header("User-Agent", "AmorikFM/2.1.5")
             .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val pfClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
@@ -685,7 +705,7 @@ class AmorikMedia(
     }
 
     private fun fetchYandexJson(url: String): JSONObject {
-        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.4").header("Accept", "application/json").build()
+        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.5").header("Accept", "application/json").build()
         val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
         ymClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -707,7 +727,7 @@ class AmorikMedia(
                 try {
                     val body = FormBody.Builder().add("track-ids", chunk.joinToString(",")).build()
                     val req = Request.Builder().url("https://api.music.yandex.net/tracks")
-                        .header("User-Agent", "AmorikFM/2.1.4").post(body).build()
+                        .header("User-Agent", "AmorikFM/2.1.5").post(body).build()
                     ymClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("result")
@@ -881,33 +901,112 @@ class AmorikMedia(
         return cleanUploader to clean
     }
 
-    fun resolveTrackAudioStream(trackId: Long, autoDownload: Boolean, dataSaver: Boolean): StreamTarget {
+    fun resolveTrackAudioStream(
+        trackId: Long,
+        autoDownload: Boolean,
+        dataSaver: Boolean,
+        forceRecover: Boolean = false
+    ): StreamTarget {
         val track = db.getTrack(trackId) ?: throw IllegalStateException("Трек не найден")
         val af = if (track.isNull("audio_file")) null else track.optString("audio_file", "")
-        if (!af.isNullOrBlank()) {
+        if (!forceRecover && !af.isNullOrBlank()) {
             val f = File(settings.audioDir, af)
             if (f.isFile && f.length() > 1024) {
                 val mime = if (track.isNull("audio_mime")) mimeForFile(f) else track.optString("audio_mime", mimeForFile(f))
                 return StreamTarget.LocalFile(f, mime)
             }
         }
-        if (autoDownload) {
+        if (autoDownload && !forceRecover) {
             val cached = cacheTrackAudio(trackId)
             val newAf = cached.optString("audio_file", "")
             val f = File(settings.audioDir, newAf)
             return StreamTarget.LocalFile(f, cached.optString("audio_mime", mimeForFile(f)))
         }
 
-        val resolvedUrl = ensureTrackSourceUrl(track)
+        val resolvedUrl = if (forceRecover) "" else runCatching { ensureTrackSourceUrl(track) }.getOrDefault("")
         val plat = db.getTrack(trackId)?.optString("source_type", "youtube") ?: "youtube"
         val cacheKey = "aud:${trackId}:${if (dataSaver) "ds" else "hq"}"
-        streamCache[cacheKey]?.let {
-            if (it.expiresAtMs > System.currentTimeMillis() + 60_000L) return StreamTarget.Remote(it)
+        if (!forceRecover) {
+            streamCache[cacheKey]?.let {
+                if (it.expiresAtMs > System.currentTimeMillis() + 60_000L) return StreamTarget.Remote(it)
+            }
         }
 
-        val info = extractBestAudioRemote(resolvedUrl, plat, dataSaver)
+        val firstRes = if (resolvedUrl.startsWith("http")) {
+            runCatching { extractBestAudioRemote(resolvedUrl, plat, dataSaver) }
+        } else {
+            Result.failure(IllegalStateException("Пустой источник"))
+        }
+        val info = firstRes.getOrElse { firstErr ->
+            val bad = if (resolvedUrl.startsWith("http")) resolvedUrl else track.optString("source_url", "")
+            val recovered = resolveWorkingCandidateFallback(trackId, track, bad.ifBlank { null }, dataSaver)
+                ?: throw firstErr
+            recovered
+        }
         streamCache[cacheKey] = info
         return StreamTarget.Remote(info)
+    }
+
+    private fun collectFallbackCandidates(title: String, artist: String, expectedDurMs: Long, badUrl: String?): List<MediaItem> {
+        val baseQ = "$artist - $title".trim().trimStart('-').trim()
+        val altQ = "$artist $title audio".trim()
+        val scQ = "$artist $title".trim()
+        val lists = listOf(
+            searchMedia(baseQ, "youtube", 1, 5),
+            searchMedia(altQ, "youtube", 1, 4),
+            searchMedia(scQ, "soundcloud", 1, 4)
+        )
+        val seen = HashSet<String>()
+        if (!badUrl.isNullOrBlank()) seen.add(badUrl)
+        val out = mutableListOf<MediaItem>()
+        for (lst in lists) {
+            for (item in lst) {
+                val u = item.sourceUrl
+                if (!u.isNullOrBlank() && seen.add(u)) {
+                    out.add(item)
+                }
+            }
+        }
+        out.sortByDescending { scoreCandidate(it, title, artist, expectedDurMs) }
+        return out
+    }
+
+    private fun resolveWorkingCandidateFallback(
+        trackId: Long,
+        track: JSONObject,
+        badUrl: String?,
+        dataSaver: Boolean
+    ): RemoteStreamInfo? {
+        val title = track.optString("title", "")
+        val artist = track.optString("artist", "")
+        val expectedDur = track.optLong("duration_ms", 0L)
+        val candidates = collectFallbackCandidates(title, artist, expectedDur, badUrl)
+        for (alt in candidates.take(6)) {
+            val altUrl = alt.sourceUrl ?: continue
+            val extracted = runCatching { extractBestAudioRemote(altUrl, alt.platform, dataSaver) }.getOrNull()
+                ?: continue
+            val covFile = if (track.isNull("cover_file") && !dataSaver && !alt.thumbnail.isNullOrBlank()) {
+                downloadCoverHashed(alt.thumbnail)
+            } else {
+                null
+            }
+            if (alt.platform != "youtube") {
+                val vf = File(settings.videoDir, "vid_tr_$trackId.mp4")
+                if (vf.isFile) vf.delete()
+            }
+            db.updateTrackMedia(
+                trackId,
+                sourceUrl = altUrl,
+                sourceId = alt.sourceId,
+                sourceTitle = alt.sourceTitle,
+                coverFile = covFile,
+                clearVideo = (alt.platform != "youtube")
+            )
+            if (!alt.thumbnail.isNullOrBlank()) db.updateTrackCover(trackId, covFile, alt.thumbnail)
+            db.setTrackSourceType(trackId, alt.platform)
+            return extracted
+        }
+        return null
     }
 
     private fun ensureTrackSourceUrl(track: JSONObject): String {
@@ -1001,21 +1100,62 @@ class AmorikMedia(
         return StreamTarget.Remote(fresh)
     }
 
+    private fun unwantedVariantPenalty(candTitleRaw: String, expectedRaw: String): Double {
+        val candLow = candTitleRaw.lowercase()
+        val expLow = expectedRaw.lowercase()
+        val tokenRe = Regex("[0-9a-zа-яё]+")
+        val candTokens = tokenRe.findAll(candLow).map { it.value }.toSet()
+        val expTokens = tokenRe.findAll(expLow).map { it.value }.toSet()
+
+        val phrases = listOf(
+            "sped up", "speed up", "1 hour", "10 hours", "bass boosted",
+            "live at", "live @", "tiny desk", "colors show", "без слов",
+            "no vocals", "without vocals", "off vocal", "backing track", "type beat", "живой звук"
+        )
+        val words = listOf(
+            "slowed", "reverb", "nightcore", "8d", "karaoke", "reaction", "loop",
+            "cover", "remix", "live", "acoustic", "instrumental", "piano", "guitar",
+            "tutorial", "minus", "минус", "минусовка", "караоке", "реакция",
+            "кавер", "ремикс", "лайв", "концерт", "concert", "выступление",
+            "festival", "фестиваль", "unplugged", "session", "инструментал",
+            "акустика", "acapella", "акапелла", "акапела"
+        )
+        var penalty = 0.0
+        for (p in phrases) {
+            if (p in candLow && p !in expLow) penalty += 70.0
+        }
+        for (w in words) {
+            if (w in candTokens && w !in expTokens) penalty += 60.0
+        }
+        return penalty
+    }
+
+    private fun reorderSearchResults(items: List<MediaItem>, query: String): List<MediaItem> {
+        if (items.size <= 1) return items
+        return items.sortedBy { if (unwantedVariantPenalty("${it.title} ${it.sourceTitle}", query) > 0.0) 1 else 0 }
+    }
+
     private fun scoreCandidate(c: MediaItem, wantTitle: String, wantArtist: String, expectedMs: Long): Double {
         var score = 0.0
-        val hay = "${c.artist} ${c.title} ${c.sourceTitle}".lowercase()
+        val candTitle = "${c.title} ${c.sourceTitle}".lowercase()
+        val candArtist = c.artist.lowercase()
+        val hay = "$candArtist $candTitle"
         val wTitle = wantTitle.lowercase()
         val wArtist = wantArtist.lowercase()
-        if (wTitle.isNotEmpty() && wTitle in hay) score += 25.0
-        if (wArtist.isNotEmpty() && wArtist in hay) score += 20.0
+        if (wTitle.isNotEmpty() && wTitle in hay) score += 28.0
+        if (wArtist.isNotEmpty() && wArtist in hay) score += 22.0
+        if (candArtist.endsWith("- topic")) score += 30.0
+        if ("official audio" in candTitle || "(audio)" in candTitle) score += 14.0
         if (expectedMs > 0 && c.durationMs > 0) {
             val diffSec = kotlin.math.abs(expectedMs - c.durationMs) / 1000.0
-            score += (20.0 - diffSec).coerceAtLeast(-20.0)
+            val expSec = expectedMs / 1000.0
+            if (expSec >= 1200.0 && diffSec <= expSec * 0.06) {
+                score += 24.0
+            } else {
+                score += (26.0 - diffSec).coerceAtLeast(-35.0)
+            }
         }
-        val penalties = listOf("slowed", "reverb", "nightcore", "sped up", "8d", "karaoke", "cover", "remix", "минус")
-        for (p in penalties) {
-            if (p in hay && p !in wTitle) score -= 18.0
-        }
+        score -= unwantedVariantPenalty("${c.title} ${c.sourceTitle}", "$wantArtist $wantTitle")
         return score
     }
 
@@ -1073,42 +1213,86 @@ class AmorikMedia(
         )
     }
 
-    fun cacheTrackAudio(trackId: Long): JSONObject {
+    fun cacheTrackAudio(
+        trackId: Long,
+        formatOverride: String? = null,
+        exportMusicOverride: Boolean? = null
+    ): JSONObject {
         synchronized(lockFor("aud:$trackId")) {
             val cur = db.getTrack(trackId) ?: throw IllegalStateException("Трек не найден")
-            val af = if (cur.isNull("audio_file")) null else cur.optString("audio_file", "")
-            if (!af.isNullOrBlank() && File(settings.audioDir, af).isFile) return cur
+            val s = settings.load()
+            val targetFmt = (formatOverride ?: s.optString("download_format", "mp3")).lowercase()
+                .let { if (it in setOf("mp3", "flac", "original")) it else "mp3" }
+            val exportMusic = exportMusicOverride ?: s.optBoolean("export_to_music", true)
 
-            val srcUrl = ensureTrackSourceUrl(cur)
-            val ds = settings.load().optBoolean("data_saver", false)
+            val af = if (cur.isNull("audio_file")) null else cur.optString("audio_file", "")
+            if (!af.isNullOrBlank()) {
+                val existing = File(settings.audioDir, af)
+                if (existing.isFile && existing.length() > 1024) {
+                    val curExt = existing.extension.lowercase()
+                    val finalFile = if (targetFmt != "original" && curExt != targetFmt) {
+                        val conv = File(settings.audioDir, "tr_$trackId.$targetFmt")
+                        if (transcodeAudioWithFfmpeg(existing, conv, targetFmt, cur)) {
+                            if (conv.absolutePath != existing.absolutePath) existing.delete()
+                            conv
+                        } else {
+                            conv.delete()
+                            existing
+                        }
+                    } else existing
+                    val mime = mimeForFile(finalFile)
+                    val updated = db.updateTrackMedia(trackId, audioFile = finalFile.name, audioMime = mime) ?: cur
+                    if (exportMusic) runCatching { exportTrackToDeviceMusic(updated, finalFile) }
+                    return updated
+                }
+            }
+
+            val srcUrl = runCatching { ensureTrackSourceUrl(cur) }.getOrDefault("")
+            val ds = s.optBoolean("data_saver", false)
             val refreshed = db.getTrack(trackId) ?: cur
             val srcType = refreshed.optString("source_type", "youtube")
-            return try {
-                downloadAndSaveAudio(trackId, refreshed, srcUrl, srcType, ds)
+            val updated = try {
+                if (!srcUrl.startsWith("http")) throw IllegalStateException("Пустой источник")
+                downloadAndSaveAudio(trackId, refreshed, srcUrl, srcType, ds, targetFmt)
             } catch (firstErr: Throwable) {
                 val title = refreshed.optString("title", "")
                 val artist = refreshed.optString("artist", "")
-                val q = "$artist - $title".trim().trimStart('-').trim()
-                val alt = searchMedia(q, "youtube", 1, 6)
-                    .filter { !it.sourceUrl.isNullOrBlank() && it.sourceUrl != srcUrl }
-                    .maxByOrNull { scoreCandidate(it, title, artist, refreshed.optLong("duration_ms", 0L)) }
-                    ?: throw firstErr
-                val altUrl = alt.sourceUrl ?: throw firstErr
-                val covFile = if (refreshed.isNull("cover_file") && !ds && !alt.thumbnail.isNullOrBlank()) {
-                    downloadCoverHashed(alt.thumbnail)
-                } else {
-                    null
+                val candidates = collectFallbackCandidates(title, artist, refreshed.optLong("duration_ms", 0L), srcUrl.ifBlank { null })
+                var result: JSONObject? = null
+                for (alt in candidates.take(6)) {
+                    val altUrl = alt.sourceUrl ?: continue
+                    val tryRes = runCatching {
+                        val covFile = if (refreshed.isNull("cover_file") && !ds && !alt.thumbnail.isNullOrBlank()) {
+                            downloadCoverHashed(alt.thumbnail)
+                        } else null
+                        if (alt.platform != "youtube") {
+                            File(settings.videoDir, "vid_tr_$trackId.mp4").delete()
+                        }
+                        db.updateTrackMedia(
+                            trackId,
+                            sourceUrl = altUrl,
+                            sourceId = alt.sourceId,
+                            sourceTitle = alt.sourceTitle,
+                            coverFile = covFile,
+                            clearVideo = (alt.platform != "youtube")
+                        )
+                        if (!alt.thumbnail.isNullOrBlank()) db.updateTrackCover(trackId, covFile, alt.thumbnail)
+                        db.setTrackSourceType(trackId, alt.platform)
+                        downloadAndSaveAudio(trackId, db.getTrack(trackId) ?: refreshed, altUrl, alt.platform, ds, targetFmt)
+                    }.getOrNull()
+                    if (tryRes != null) {
+                        result = tryRes
+                        break
+                    }
                 }
-                db.updateTrackMedia(
-                    trackId,
-                    sourceUrl = altUrl,
-                    sourceId = alt.sourceId,
-                    sourceTitle = alt.sourceTitle,
-                    coverFile = covFile
-                )
-                db.setTrackSourceType(trackId, alt.platform)
-                downloadAndSaveAudio(trackId, db.getTrack(trackId) ?: refreshed, altUrl, alt.platform, ds)
+                result ?: throw firstErr
             }
+            val savedName = updated.optString("audio_file", "")
+            val savedFile = if (savedName.isNotEmpty()) File(settings.audioDir, savedName) else null
+            if (exportMusic && savedFile != null && savedFile.isFile) {
+                runCatching { exportTrackToDeviceMusic(updated, savedFile) }
+            }
+            return updated
         }
     }
 
@@ -1117,18 +1301,143 @@ class AmorikMedia(
         cur: JSONObject,
         srcUrl: String,
         srcType: String,
-        ds: Boolean
+        ds: Boolean,
+        targetFmt: String = "mp3"
     ): JSONObject {
         val remote = extractBestAudioRemote(srcUrl, srcType, ds)
-        val ext = when {
+        val rawExt = when {
+            "flac" in remote.mime -> "flac"
             "webm" in remote.mime -> "webm"
             "mpeg" in remote.mime -> "mp3"
             else -> "m4a"
         }
-        val fname = "tr_$trackId.$ext"
-        val dest = File(settings.audioDir, fname)
-        downloadStreamToFile(remote, dest)
-        return db.updateTrackMedia(trackId, audioFile = fname, audioMime = remote.mime) ?: cur
+        val rawFile = File(settings.audioDir, "tr_${trackId}_raw.$rawExt")
+        downloadStreamToFile(remote, rawFile)
+        val finalFile = if (targetFmt != "original" && rawExt != targetFmt) {
+            val dest = File(settings.audioDir, "tr_$trackId.$targetFmt")
+            if (transcodeAudioWithFfmpeg(rawFile, dest, targetFmt, cur)) {
+                rawFile.delete()
+                dest
+            } else {
+                dest.delete()
+                val keep = File(settings.audioDir, "tr_$trackId.$rawExt")
+                keep.delete()
+                rawFile.renameTo(keep)
+                keep
+            }
+        } else {
+            val dest = File(settings.audioDir, "tr_$trackId.$rawExt")
+            dest.delete()
+            rawFile.renameTo(dest)
+            dest
+        }
+        val mime = mimeForFile(finalFile)
+        return db.updateTrackMedia(trackId, audioFile = finalFile.name, audioMime = mime) ?: cur
+    }
+
+    private fun transcodeAudioWithFfmpeg(input: File, output: File, targetFmt: String, track: JSONObject): Boolean {
+        val tmpOut = File(output.parentFile, "tmp_${output.name}")
+        tmpOut.delete()
+        val covUrl = track.optString("cover_url", "")
+        val covFile = if (covUrl.startsWith("/api/covers/")) {
+            File(settings.coversDir, covUrl.removePrefix("/api/covers/")).takeIf { it.isFile && it.length() > 100 }
+        } else null
+
+        val args = mutableListOf("-hide_banner", "-loglevel", "error", "-y", "-i", input.absolutePath)
+        if (covFile != null) {
+            args.addAll(listOf("-i", covFile.absolutePath, "-map", "0:a:0", "-map", "1:v:0", "-disposition:v:0", "attached_pic"))
+        } else {
+            args.add("-vn")
+        }
+        if (targetFmt == "flac") {
+            args.addAll(listOf("-c:a", "flac", "-compression_level", "5"))
+        } else {
+            args.addAll(listOf("-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"))
+        }
+        if (covFile != null) {
+            args.addAll(listOf("-c:v", "mjpeg"))
+        }
+        val title = track.optString("title", "").trim()
+        val artist = track.optString("artist", "").trim()
+        if (title.isNotEmpty()) args.addAll(listOf("-metadata", "title=$title"))
+        if (artist.isNotEmpty()) args.addAll(listOf("-metadata", "artist=$artist"))
+        args.addAll(listOf("-metadata", "album=AmorikFM", tmpOut.absolutePath))
+
+        val session = FFmpegKit.executeWithArguments(args.toTypedArray())
+        if (ReturnCode.isSuccess(session.returnCode) && tmpOut.isFile && tmpOut.length() > 1024) {
+            output.delete()
+            if (!tmpOut.renameTo(output)) {
+                tmpOut.copyTo(output, overwrite = true)
+                tmpOut.delete()
+            }
+            return true
+        }
+        tmpOut.delete()
+        return false
+    }
+
+    fun sanitizeTrackFilename(artist: String, title: String, ext: String): String {
+        val baseRaw = if (artist.isBlank()) title.trim() else "${artist.trim()} - ${title.trim()}"
+        val clean = baseRaw.replace(Regex("""[\\/:*?"<>|\u0000-\u001F]"""), "_")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .ifEmpty { "track" }
+            .take(120)
+            .trimEnd('.')
+        return "$clean.${ext.trimStart('.')}"
+    }
+
+    fun exportTrackToDeviceMusic(track: JSONObject, srcFile: File): String {
+        val ext = srcFile.extension.lowercase().ifEmpty { "mp3" }
+        val fileName = sanitizeTrackFilename(track.optString("artist", ""), track.optString("title", "Track"), ext)
+        val mime = mimeForFile(srcFile)
+        val artist = track.optString("artist", "").trim()
+        val title = track.optString("title", "").trim()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = "${Environment.DIRECTORY_MUSIC}/AmorikFM"
+            val resolver = context.contentResolver
+            runCatching {
+                resolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Audio.Media._ID),
+                    "${MediaStore.Audio.Media.DISPLAY_NAME}=? AND ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?",
+                    arrayOf(fileName, "%AmorikFM%"),
+                    null
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val existingId = c.getLong(0)
+                        resolver.delete(ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, existingId), null, null)
+                    }
+                }
+            }
+            val cv = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Audio.Media.MIME_TYPE, mime)
+                put(MediaStore.Audio.Media.RELATIVE_PATH, relPath)
+                if (title.isNotEmpty()) put(MediaStore.Audio.Media.TITLE, title)
+                if (artist.isNotEmpty()) put(MediaStore.Audio.Media.ARTIST, artist)
+                put(MediaStore.Audio.Media.ALBUM, "AmorikFM")
+                put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cv)
+                ?: throw IllegalStateException("Не удалось создать файл в Music/AmorikFM")
+            resolver.openOutputStream(uri)?.use { out ->
+                srcFile.inputStream().buffered(65536).use { inp -> inp.copyTo(out) }
+            }
+            cv.clear()
+            cv.put(MediaStore.Audio.Media.IS_PENDING, 0)
+            resolver.update(uri, cv, null, null)
+            return "$relPath/$fileName"
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "AmorikFM")
+            dir.mkdirs()
+            val dest = File(dir, fileName)
+            srcFile.copyTo(dest, overwrite = true)
+            return dest.absolutePath
+        }
     }
 
     fun getTrackVideoInfo(trackId: Long, force: Boolean, dataSaver: Boolean): JSONObject {
@@ -1437,7 +1746,7 @@ class AmorikMedia(
         val req = Request.Builder().url(info.url).apply {
             info.headers.forEach { (k, v) -> header(k, v) }
         }.build()
-        http.newCall(req).execute().use { resp ->
+        streamHttp.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
             resp.body?.byteStream()?.use { inp ->
                 tmp.outputStream().buffered(65536).use { out ->
@@ -1457,9 +1766,9 @@ class AmorikMedia(
         }
     }
 
-    private fun downloadParallelChunks(info: RemoteStreamInfo, tmp: File, total: Long, chunks: Int) {
+    private fun downloadParallelChunks(info: RemoteStreamInfo, tmp: File, total: Long, ignoredChunks: Int) {
         RandomAccessFile(tmp, "rw").use { it.setLength(total) }
-        val step = (total + chunks - 1) / chunks
+        val step = 4L * 1024L * 1024L
         val ranges = mutableListOf<Pair<Long, Long>>()
         var pos = 0L
         while (pos < total) {
@@ -1467,36 +1776,48 @@ class AmorikMedia(
             ranges.add(pos to end)
             pos = end + 1
         }
-        val exec = Executors.newFixedThreadPool(ranges.size)
+        val exec = Executors.newFixedThreadPool(minOf(4, ranges.size))
         val latch = CountDownLatch(ranges.size)
         val errRef = AtomicReference<Throwable?>(null)
         for ((start, end) in ranges) {
             exec.execute {
                 try {
-                    val req = Request.Builder().url(info.url).apply {
-                        info.headers.forEach { (k, v) -> header(k, v) }
-                        header("Range", "bytes=$start-$end")
-                    }.build()
-                    http.newCall(req).execute().use { resp ->
-                        if (resp.code != 206 && resp.code != 200) {
-                            throw IllegalStateException("HTTP ${resp.code}")
-                        }
-                        val body = resp.body?.byteStream() ?: throw IllegalStateException("Empty chunk")
-                        RandomAccessFile(tmp, "rw").use { raf ->
-                            raf.seek(start)
-                            val buf = ByteArray(65536)
-                            var written = 0L
-                            val expected = end - start + 1
-                            while (written < expected) {
-                                val n = body.read(buf)
-                                if (n <= 0) break
-                                val toWrite = minOf(n.toLong(), expected - written).toInt()
-                                raf.write(buf, 0, toWrite)
-                                written += toWrite
+                    var lastErr: Throwable = IllegalStateException("Chunk error")
+                    var ok = false
+                    for (attempt in 0 until 3) {
+                        try {
+                            val req = Request.Builder().url(info.url).apply {
+                                info.headers.forEach { (k, v) -> header(k, v) }
+                                header("Range", "bytes=$start-$end")
+                            }.build()
+                            streamHttp.newCall(req).execute().use { resp ->
+                                if (resp.code != 206 && resp.code != 200) {
+                                    throw IllegalStateException("HTTP ${resp.code}")
+                                }
+                                val body = resp.body?.byteStream() ?: throw IllegalStateException("Empty chunk")
+                                RandomAccessFile(tmp, "rw").use { raf ->
+                                    raf.seek(start)
+                                    val buf = ByteArray(65536)
+                                    var written = 0L
+                                    val expected = end - start + 1
+                                    while (written < expected) {
+                                        val n = body.read(buf)
+                                        if (n <= 0) break
+                                        val toWrite = minOf(n.toLong(), expected - written).toInt()
+                                        raf.write(buf, 0, toWrite)
+                                        written += toWrite
+                                    }
+                                    if (written != expected) throw IllegalStateException("Short chunk")
+                                }
                             }
-                            if (written != expected) throw IllegalStateException("Short chunk")
+                            ok = true
+                            break
+                        } catch (t: Throwable) {
+                            lastErr = t
+                            Thread.sleep(250L * (attempt + 1))
                         }
                     }
+                    if (!ok) throw lastErr
                 } catch (t: Throwable) {
                     errRef.compareAndSet(null, t)
                 } finally {
@@ -1504,9 +1825,217 @@ class AmorikMedia(
                 }
             }
         }
-        latch.await(120, TimeUnit.SECONDS)
+        latch.await(900, TimeUnit.SECONDS)
         exec.shutdown()
         errRef.get()?.let { throw it }
+    }
+
+    fun getOrFetchTrackLyrics(trackId: Long, forceRefresh: Boolean = false): JSONObject {
+        val track = db.getTrack(trackId) ?: throw IllegalStateException("Трек не найден")
+        if (!forceRefresh) {
+            db.getTrackLyrics(trackId)?.let { (plain, synced) ->
+                if (!plain.isNullOrBlank() || !synced.isNullOrBlank()) {
+                    val disp = plain ?: stripLrcTimestamps(synced!!)
+                    return JSONObject()
+                        .put("lyrics", disp)
+                        .put("synced_lyrics", synced ?: JSONObject.NULL)
+                        .put("source", "Кэш медиатеки")
+                        .put("cached", true)
+                }
+            }
+        }
+        val res = lookupExternalLyrics(
+            track.optString("title", ""),
+            track.optString("artist", ""),
+            track.optLong("duration_ms", 0L),
+            if (track.isNull("source_url")) null else track.optString("source_url", "")
+        )
+        db.saveTrackLyrics(
+            trackId,
+            res.optString("lyrics", ""),
+            if (res.isNull("synced_lyrics")) null else res.optString("synced_lyrics", "")
+        )
+        return res
+    }
+
+    fun lookupExternalLyrics(rawTitle: String, rawArtist: String, durationMs: Long, sourceUrl: String?): JSONObject {
+        val cleanTitle = cleanMetaForLyrics(rawTitle)
+        val cleanArtist = cleanMetaForLyrics(rawArtist)
+        val primaryArtist = cleanArtist.split(",", "&").first().split(" feat", ignoreCase = true).first().trim()
+
+        // 1) LRCLIB exact
+        fetchLrclibExact(cleanTitle, cleanArtist, durationMs)?.let { return it }
+
+        // 2) LRCLIB search cascade
+        val urls = mutableListOf(
+            "https://lrclib.net/api/search?track_name=${encParam(cleanTitle)}&artist_name=${encParam(cleanArtist)}"
+        )
+        if (primaryArtist.isNotEmpty() && primaryArtist != cleanArtist) {
+            urls.add("https://lrclib.net/api/search?track_name=${encParam(cleanTitle)}&artist_name=${encParam(primaryArtist)}")
+        }
+        urls.add("https://lrclib.net/api/search?q=${encParam("$primaryArtist $cleanTitle".trim())}")
+        if (cleanTitle.length >= 4) {
+            urls.add("https://lrclib.net/api/search?q=${encParam(cleanTitle)}")
+        }
+        for (u in urls) {
+            fetchLrclibSearch(u, cleanTitle, cleanArtist, durationMs)?.let { return it }
+        }
+
+        // 3) lyrics.ovh
+        for (art in listOf(cleanArtist, primaryArtist).distinct()) {
+            if (art.isBlank() || cleanTitle.isBlank()) continue
+            val lovhUrl = "https://api.lyrics.ovh/v1/${encPath(art)}/${encPath(cleanTitle)}"
+            val txt = runCatching {
+                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.5").build()
+                http.newCall(req).execute().use { r ->
+                    if (!r.isSuccessful) null
+                    else JSONObject(r.body?.string() ?: "{}").optString("lyrics", "").trim().takeIf { it.isNotEmpty() }
+                }
+            }.getOrNull()
+            if (txt != null) {
+                return JSONObject().put("lyrics", txt).put("synced_lyrics", JSONObject.NULL).put("source", "Lyrics.ovh").put("cached", false)
+            }
+        }
+
+        // 4) YouTube captions/subtitles fallback via NewPipe
+        val ytUrl = sourceUrl?.takeIf { "youtube.com" in it.lowercase() || "youtu.be" in it.lowercase() }
+            ?: searchMedia("$cleanArtist $cleanTitle".trim(), "youtube", 1, 2).firstOrNull()?.sourceUrl
+        if (!ytUrl.isNullOrBlank()) {
+            fetchYoutubeCaptionsLyrics(ytUrl)?.let { return it }
+        }
+
+        throw IllegalStateException("Текст для этого трека пока не найден — вы можете вставить его вручную")
+    }
+
+    private fun cleanMetaForLyrics(s: String): String {
+        val brRe = Regex("""\s*[\[(][^)\]]*(official|audio|video|lyrics|visualizer|remaster|explicit|slowed|reverb|speed up|feat\.?|ft\.?)[^)\]]*[\])]""", RegexOption.IGNORE_CASE)
+        return brRe.replace(s, "")
+            .replace("— Topic", "", ignoreCase = true)
+            .replace("- Topic", "", ignoreCase = true)
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    private fun encParam(s: String): String = URLEncoder.encode(s, "UTF-8")
+    private fun encPath(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+    private fun fetchLrclibExact(title: String, artist: String, durationMs: Long): JSONObject? {
+        if (title.isBlank() || artist.isBlank()) return null
+        var url = "https://lrclib.net/api/get?track_name=${encParam(title)}&artist_name=${encParam(artist)}"
+        if (durationMs > 0) url += "&duration=${maxOf(1L, durationMs / 1000L)}"
+        return runCatching {
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.5").build()
+            http.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) null else lrclibJsonToResult(JSONObject(r.body?.string() ?: "{}"))
+            }
+        }.getOrNull()
+    }
+
+    private fun fetchLrclibSearch(url: String, wantTitle: String, wantArtist: String, durationMs: Long): JSONObject? {
+        return runCatching {
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.5").build()
+            http.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) return@use null
+                val arr = JSONArray(r.body?.string() ?: "[]")
+                val wt = wantTitle.lowercase()
+                val wa = wantArtist.lowercase()
+                var bestScore = -999
+                var bestObj: JSONObject? = null
+                for (i in 0 until arr.length()) {
+                    val it = arr.optJSONObject(i) ?: continue
+                    val sync = it.optString("syncedLyrics", "").trim()
+                    val plain = it.optString("plainLyrics", "").trim()
+                    if (sync.isEmpty() && plain.isEmpty()) continue
+                    val tn = it.optString("trackName", "").lowercase()
+                    val an = it.optString("artistName", "").lowercase()
+                    var sc = 0
+                    if (tn == wt) sc += 60 else if (tn.contains(wt) || wt.contains(tn)) sc += 30
+                    if (wa.isNotEmpty() && (an == wa || an.contains(wa) || wa.contains(an))) sc += 45
+                    if (sync.isNotEmpty()) sc += 20
+                    if (durationMs > 0) {
+                        val dSec = it.optDouble("duration", 0.0)
+                        if (dSec > 0) {
+                            val diff = kotlin.math.abs((durationMs / 1000.0) - dSec)
+                            if (diff <= 5.0) sc += 25 else if (diff > 40.0) sc -= 25
+                        }
+                    }
+                    if (sc > bestScore) {
+                        bestScore = sc
+                        bestObj = it
+                    }
+                }
+                if (bestScore >= 20 && bestObj != null) lrclibJsonToResult(bestObj) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun lrclibJsonToResult(item: JSONObject): JSONObject? {
+        val synced = item.optString("syncedLyrics", "").trim().takeIf { it.isNotEmpty() && !item.isNull("syncedLyrics") }
+        val plainRaw = item.optString("plainLyrics", "").trim().takeIf { it.isNotEmpty() && !item.isNull("plainLyrics") }
+            ?: synced?.let { stripLrcTimestamps(it) }
+        val plain = plainRaw ?: return null
+        return JSONObject()
+            .put("lyrics", plain)
+            .put("synced_lyrics", synced ?: JSONObject.NULL)
+            .put("source", "LRCLIB")
+            .put("cached", false)
+    }
+
+    private fun stripLrcTimestamps(lrc: String): String {
+        val re = Regex("""^\s*\[[^\]]+]\s*""")
+        return lrc.lines().joinToString("\n") { re.replace(it, "").trim() }.trim()
+    }
+
+    private fun fetchYoutubeCaptionsLyrics(ytUrl: String): JSONObject? {
+        return runCatching {
+            val ex = ServiceList.YouTube.getStreamExtractor(ytUrl)
+            ex.fetchPage()
+            val subs = ex.getSubtitles(MediaFormat.VTT) ?: emptyList()
+            if (subs.isEmpty()) return@runCatching null
+            val picked = subs.firstOrNull { it.languageTag.startsWith("ru", true) }
+                ?: subs.firstOrNull { it.languageTag.startsWith("en", true) }
+                ?: subs.first()
+            val subUrl = picked.content
+            if (subUrl.isNullOrBlank()) return@runCatching null
+            val req = Request.Builder().url(subUrl).header("User-Agent", OkHttpDownloader.USER_AGENT).build()
+            val vttRaw = http.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+                ?: return@runCatching null
+            parseVttToLyrics(vttRaw)
+        }.getOrNull()
+    }
+
+    private fun parseVttToLyrics(vtt: String): JSONObject? {
+        val tagRe = Regex("""<[^>]+>""")
+        val synced = mutableListOf<String>()
+        val plain = mutableListOf<String>()
+        var curTs: String? = null
+        for (raw in vtt.lines()) {
+            val ln = raw.trim()
+            if (ln.isEmpty() || ln.startsWith("WEBVTT") || ln.startsWith("Kind:") || ln.startsWith("Language:")) continue
+            if ("-->" in ln) {
+                val startStr = ln.substringBefore("-->").trim().replace(',', '.')
+                val parts = startStr.split(":")
+                val (m, s) = when (parts.size) {
+                    3 -> ((parts[0].toLongOrNull() ?: 0L) * 60 + (parts[1].toLongOrNull() ?: 0L)) to parts[2]
+                    2 -> (parts[0].toLongOrNull() ?: 0L) to parts[1]
+                    else -> 0L to "00.00"
+                }
+                val secShort = if (s.length >= 5) s.substring(0, 5) else s
+                curTs = String.format(java.util.Locale.US, "[%02d:%s]", m, secShort)
+                continue
+            }
+            if (ln.all { it.isDigit() }) continue
+            val clean = tagRe.replace(ln, "").trim()
+            if (clean.isEmpty() || plain.lastOrNull() == clean) continue
+            curTs?.let { synced.add("$it $clean"); curTs = null }
+            plain.add(clean)
+        }
+        if (plain.isEmpty()) return null
+        return JSONObject()
+            .put("lyrics", plain.joinToString("\n"))
+            .put("synced_lyrics", if (synced.isEmpty()) JSONObject.NULL else synced.joinToString("\n"))
+            .put("source", "Субтитры YouTube")
+            .put("cached", false)
     }
 
     fun mimeForFile(f: File): String = when (f.extension.lowercase()) {
