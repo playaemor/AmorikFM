@@ -406,7 +406,7 @@ class AmorikMedia(
             .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.8").build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.9").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
@@ -538,7 +538,7 @@ class AmorikMedia(
         val req = Request.Builder()
             .url("https://api-partner.spotify.com/pathfinder/v2/query")
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", "AmorikFM/2.1.8")
+            .header("User-Agent", "AmorikFM/2.1.9")
             .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val pfClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
@@ -706,7 +706,7 @@ class AmorikMedia(
     }
 
     private fun fetchYandexJson(url: String): JSONObject {
-        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.8").header("Accept", "application/json").build()
+        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.9").header("Accept", "application/json").build()
         val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
         ymClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -728,7 +728,7 @@ class AmorikMedia(
                 try {
                     val body = FormBody.Builder().add("track-ids", chunk.joinToString(",")).build()
                     val req = Request.Builder().url("https://api.music.yandex.net/tracks")
-                        .header("User-Agent", "AmorikFM/2.1.8").post(body).build()
+                        .header("User-Agent", "AmorikFM/2.1.9").post(body).build()
                     ymClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("result")
@@ -2240,7 +2240,7 @@ class AmorikMedia(
             if (art.isBlank() || cleanTitle.isBlank()) continue
             val lovhUrl = "https://api.lyrics.ovh/v1/${encPath(art)}/${encPath(cleanTitle)}"
             val txt = runCatching {
-                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.8").build()
+                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.9").build()
                 http.newCall(req).execute().use { r ->
                     if (!r.isSuccessful) null
                     else JSONObject(r.body?.string() ?: "{}").optString("lyrics", "").trim().takeIf { it.isNotEmpty() }
@@ -2278,7 +2278,7 @@ class AmorikMedia(
         var url = "https://lrclib.net/api/get?track_name=${encParam(title)}&artist_name=${encParam(artist)}"
         if (durationMs > 0) url += "&duration=${maxOf(1L, durationMs / 1000L)}"
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.8").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.9").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) null else lrclibJsonToResult(JSONObject(r.body?.string() ?: "{}"))
             }
@@ -2287,7 +2287,7 @@ class AmorikMedia(
 
     private fun fetchLrclibSearch(url: String, wantTitle: String, wantArtist: String, durationMs: Long): JSONObject? {
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.8").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.9").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null
                 val arr = JSONArray(r.body?.string() ?: "[]")
@@ -2358,32 +2358,61 @@ class AmorikMedia(
         }.getOrNull()
     }
 
+    private fun formatVttTsToLrc(tsRaw: String): Pair<String, Double> {
+        val s = tsRaw.trim().split(Regex("\\s+")).firstOrNull()?.replace(',', '.') ?: "00:00.000"
+        val parts = s.split(":")
+        val (m, secStr) = when (parts.size) {
+            3 -> ((parts[0].toLongOrNull() ?: 0L) * 60 + (parts[1].toLongOrNull() ?: 0L)) to parts[2]
+            2 -> (parts[0].toLongOrNull() ?: 0L) to parts[1]
+            else -> 0L to "00.00"
+        }
+        val secF = secStr.toDoubleOrNull() ?: 0.0
+        val total = m * 60.0 + secF
+        val lrc = String.format(java.util.Locale.US, "%02d:%05.2f", m, secF.coerceIn(0.0, 59.99))
+        return lrc to total
+    }
+
     private fun parseVttToLyrics(vtt: String): JSONObject? {
+        val inlineWordRe = Regex("""<(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{2,3})>""")
         val tagRe = Regex("""<[^>]+>""")
         val synced = mutableListOf<String>()
         val plain = mutableListOf<String>()
-        var curTs: String? = null
+        var curSpan: Triple<Pair<String, Double>, Pair<String, Double>, Boolean>? = null
+        var lastEnd: Pair<String, Double>? = null
         for (raw in vtt.lines()) {
             val ln = raw.trim()
             if (ln.isEmpty() || ln.startsWith("WEBVTT") || ln.startsWith("Kind:") || ln.startsWith("Language:")) continue
             if ("-->" in ln) {
-                val startStr = ln.substringBefore("-->").trim().replace(',', '.')
-                val parts = startStr.split(":")
-                val (m, s) = when (parts.size) {
-                    3 -> ((parts[0].toLongOrNull() ?: 0L) * 60 + (parts[1].toLongOrNull() ?: 0L)) to parts[2]
-                    2 -> (parts[0].toLongOrNull() ?: 0L) to parts[1]
-                    else -> 0L to "00.00"
-                }
-                val secShort = if (s.length >= 5) s.substring(0, 5) else s
-                curTs = String.format(java.util.Locale.US, "[%02d:%s]", m, secShort)
+                val sPart = formatVttTsToLrc(ln.substringBefore("-->"))
+                val ePart = formatVttTsToLrc(ln.substringAfter("-->"))
+                curSpan = Triple(sPart, ePart, true)
                 continue
             }
             if (ln.all { it.isDigit() }) continue
-            val clean = tagRe.replace(ln, "").trim()
-            if (clean.isEmpty() || plain.lastOrNull() == clean) continue
-            curTs?.let { synced.add("$it $clean"); curTs = null }
-            plain.add(clean)
+            val plainClean = tagRe.replace(ln, "").split(Regex("\\s+")).joinToString(" ").trim()
+            if (plainClean.isEmpty() || plain.lastOrNull() == plainClean) continue
+            curSpan?.let { (sPart, ePart, _) ->
+                lastEnd?.let { prev ->
+                    if (sPart.second - prev.second > 0.35) synced.add("[${prev.first}]")
+                }
+                val withWords = inlineWordRe.replace(ln) { m ->
+                    val (wlrc, _) = formatVttTsToLrc(m.groupValues[1])
+                    " <<$wlrc>> "
+                }
+                val enh = tagRe.replace(withWords, "")
+                    .replace("<<", "<")
+                    .replace(">>", ">")
+                    .split(Regex("\\s+"))
+                    .joinToString(" ")
+                    .trim()
+                val body = if ("<" in enh) enh else plainClean
+                synced.add("[${sPart.first}] $body")
+                lastEnd = if (ePart.second > sPart.second + 0.25) ePart else null
+                curSpan = null
+            }
+            plain.add(plainClean)
         }
+        lastEnd?.let { synced.add("[${it.first}]") }
         if (plain.isEmpty()) return null
         return JSONObject()
             .put("lyrics", plain.joinToString("\n"))

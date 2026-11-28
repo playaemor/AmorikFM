@@ -3994,12 +3994,34 @@ fn strip_lrc_timestamps(lrc: &str) -> String {
         .to_string()
 }
 
+fn format_vtt_ts_to_lrc(ts_raw: &str) -> (String, f64) {
+    let s = ts_raw.trim().split_whitespace().next().unwrap_or("00:00.000").replace(',', ".");
+    let parts: Vec<&str> = s.split(':').collect();
+    let (mins, secs_str) = match parts.len() {
+        3 => {
+            let h: u64 = parts[0].parse().unwrap_or(0);
+            let m: u64 = parts[1].parse().unwrap_or(0);
+            (h * 60 + m, parts[2])
+        }
+        2 => (parts[0].parse().unwrap_or(0), parts[1]),
+        _ => (0, "00.00"),
+    };
+    let sec_f: f64 = secs_str.parse().unwrap_or(0.0);
+    let total_sec = (mins as f64) * 60.0 + sec_f;
+    let sec_short = format!("{:05.2}", sec_f.clamp(0.0, 59.99));
+    (format!("{mins:02}:{sec_short}"), total_sec)
+}
+
 fn vtt_to_lyrics_result(vtt: &str) -> Option<LyricsResult> {
+    static INLINE_WORD_RE: OnceLock<Regex> = OnceLock::new();
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let inline_word_re = INLINE_WORD_RE
+        .get_or_init(|| Regex::new(r"<(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{2,3})>").unwrap());
     let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
     let mut synced_lines: Vec<String> = Vec::new();
     let mut plain_lines: Vec<String> = Vec::new();
-    let mut cur_ts: Option<String> = None;
+    let mut cur_span: Option<(String, f64, String, f64)> = None;
+    let mut last_end: Option<(String, f64)> = None;
 
     for raw_line in vtt.lines() {
         let line = raw_line.trim();
@@ -4010,36 +4032,53 @@ fn vtt_to_lyrics_result(vtt: &str) -> Option<LyricsResult> {
         {
             continue;
         }
-        if let Some((start_raw, _)) = line.split_once("-->") {
-            let s = start_raw.trim().replace(',', ".");
-            let parts: Vec<&str> = s.split(':').collect();
-            let (mins, secs) = match parts.len() {
-                3 => {
-                    let h: u64 = parts[0].parse().unwrap_or(0);
-                    let m: u64 = parts[1].parse().unwrap_or(0);
-                    (h * 60 + m, parts[2])
-                }
-                2 => (parts[0].parse().unwrap_or(0), parts[1]),
-                _ => (0, "00.00"),
-            };
-            let sec_short = if secs.len() >= 5 { &secs[..5] } else { secs };
-            cur_ts = Some(format!("[{mins:02}:{sec_short}]"));
+        if let Some((start_raw, end_raw)) = line.split_once("-->") {
+            let (s_lrc, s_sec) = format_vtt_ts_to_lrc(start_raw);
+            let (e_lrc, e_sec) = format_vtt_ts_to_lrc(end_raw);
+            cur_span = Some((s_lrc, s_sec, e_lrc, e_sec));
             continue;
         }
         if line.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        let clean = tag_re.replace_all(line, "").trim().to_string();
-        if clean.is_empty() {
+        let plain_clean = tag_re
+            .replace_all(line, "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if plain_clean.is_empty() {
             continue;
         }
-        if plain_lines.last().map(|x| x == &clean).unwrap_or(false) {
+        if plain_lines.last().map(|x| x == &plain_clean).unwrap_or(false) {
             continue;
         }
-        if let Some(ts) = cur_ts.take() {
-            synced_lines.push(format!("{ts} {clean}"));
+        if let Some((s_lrc, s_sec, e_lrc, e_sec)) = cur_span.take() {
+            if let Some((prev_e_lrc, prev_e_sec)) = last_end.take() {
+                if s_sec - prev_e_sec > 0.35 {
+                    synced_lines.push(format!("[{prev_e_lrc}]"));
+                }
+            }
+            let with_word_ts = inline_word_re.replace_all(line, |caps: &regex::Captures| {
+                let (w_lrc, _) = format_vtt_ts_to_lrc(&caps[1]);
+                format!(" <<{w_lrc}>> ")
+            });
+            let enh_clean = tag_re
+                .replace_all(&with_word_ts, "")
+                .replace("<<", "<")
+                .replace(">>", ">")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let body = if enh_clean.contains('<') { enh_clean } else { plain_clean.clone() };
+            synced_lines.push(format!("[{s_lrc}] {body}"));
+            if e_sec > s_sec + 0.25 {
+                last_end = Some((e_lrc, e_sec));
+            }
         }
-        plain_lines.push(clean);
+        plain_lines.push(plain_clean);
+    }
+    if let Some((prev_e_lrc, _)) = last_end {
+        synced_lines.push(format!("[{prev_e_lrc}]"));
     }
 
     if plain_lines.is_empty() {

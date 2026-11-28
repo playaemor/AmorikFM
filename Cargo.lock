@@ -3930,7 +3930,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spotik-core"
-version = "2.1.8"
+version = "2.1.9"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3955,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "spotik-desktop"
-version = "2.1.8"
+version = "2.1.9"
 dependencies = [
  "spotik-core",
  "tauri",
@@ -3967,7 +3967,7 @@ dependencies = [
 
 [[package]]
 name = "spotik-server"
-version = "2.1.8"
+version = "2.1.9"
 dependencies = [
  "spotik-core",
  "tokio",

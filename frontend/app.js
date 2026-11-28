@@ -52,6 +52,7 @@ const state = {
     error: null,
     parsedLines: [],
     activeLineIdx: -1,
+    syncOffsetSec: 0,
   },
   batchJob: null,
   batchPollTimer: null,
@@ -3378,18 +3379,35 @@ function openTrackContextMenu(track, x, y, playlistId) {
 // Synced & Plain Lyrics (Desktop Modal + Mobile Fullscreen Panel)
 // =========================================================================
 
+function countWordSyllableWeight(word) {
+  const s = String(word || '').toLowerCase();
+  const vowelGroups = s.match(/[аеёиоуыэюяaeiouy]+/gi);
+  let syl = vowelGroups ? vowelGroups.length : 0;
+  if (syl === 0) {
+    const alnum = s.replace(/[^0-9a-zа-яё]/gi, '');
+    syl = Math.max(1, Math.round(alnum.length / 2.8));
+  }
+  let weight = Math.max(0.85, syl * 0.92 + Math.min(0.6, s.length * 0.04));
+  if (/[,;—:–-]$/.test(s)) weight += 0.85;
+  else if (/[.!?…]$/.test(s)) weight += 1.25;
+  return weight;
+}
+
 function parseLrcLines(syncedText) {
   if (!syncedText) return [];
-  const rawEntries = [];
   const lineTimeRe = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
   const wordTimeRe = /<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>/g;
+  const offsetMatch = String(syncedText).match(/\[offset:\s*([+-]?\d+)\s*\]/i);
+  const headerOffsetSec = offsetMatch ? (parseInt(offsetMatch[1], 10) || 0) / 1000 : 0;
+
   const parseTs = (m) => {
     const mins = parseInt(m[1], 10);
     const secs = parseInt(m[2], 10);
     const msRaw = (m[3] || '0').padEnd(3, '0').slice(0, 3);
-    return mins * 60 + secs + parseInt(msRaw, 10) / 1000;
+    return Math.max(0, mins * 60 + secs + parseInt(msRaw, 10) / 1000 - headerOffsetSec);
   };
 
+  const events = [];
   for (const rawLine of String(syncedText).split(/\r?\n/)) {
     const stamps = [];
     let m;
@@ -3397,50 +3415,128 @@ function parseLrcLines(syncedText) {
     while ((m = lineTimeRe.exec(rawLine)) !== null) {
       stamps.push(parseTs(m));
     }
+    if (!stamps.length) continue;
+
     const afterLine = rawLine.replace(/\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/g, '').trim();
     const plainBody = afterLine.replace(/<\d{1,3}:\d{2}(?:\.\d{1,3})?>/g, '').replace(/\s+/g, ' ').trim();
-    if (!plainBody) continue;
+    const isBreakOnly = !plainBody || /^[♪♫•·.\-—~_\s]+$/.test(plainBody);
+    if (isBreakOnly) {
+      for (const ts of stamps) {
+        events.push({ timeSec: ts, isBreak: true, text: '', words: null, sylWeight: 0 });
+      }
+      continue;
+    }
 
-    // Parse enhanced <mm:ss.xx> word timestamps if present
+    // Parse enhanced <mm:ss.xx> word timestamps if present (splitting multi-word chunks evenly by syllable weight)
     const enhancedWords = [];
     if (stamps.length === 1 && wordTimeRe.test(afterLine)) {
       wordTimeRe.lastIndex = 0;
       const parts = afterLine.split(/<(\d{1,3}:\d{2}(?:\.\d{1,3})?)>/g);
+      const segments = [];
       let curT = stamps[0];
       for (let i = 0; i < parts.length; i++) {
         if (i % 2 === 1) {
           const tm = /^(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?$/.exec(parts[i]);
           if (tm) curT = parseTs(tm);
         } else if (parts[i].trim()) {
-          enhancedWords.push({ text: parts[i].trim(), startSec: curT, endSec: curT + 0.45 });
+          segments.push({ text: parts[i].trim(), startSec: curT });
         }
       }
-      for (let wi = 0; wi + 1 < enhancedWords.length; wi++) {
-        enhancedWords[wi].endSec = Math.max(enhancedWords[wi].startSec + 0.12, enhancedWords[wi + 1].startSec);
+      for (let si = 0; si < segments.length; si++) {
+        const seg = segments[si];
+        const segEnd = si + 1 < segments.length ? Math.max(seg.startSec + 0.12, segments[si + 1].startSec) : null;
+        const subTokens = seg.text.split(/\s+/).filter(Boolean);
+        if (subTokens.length === 1) {
+          enhancedWords.push({
+            text: subTokens[0],
+            startSec: seg.startSec,
+            endSec: segEnd ?? (seg.startSec + Math.max(0.22, countWordSyllableWeight(subTokens[0]) * 0.21)),
+          });
+        } else if (subTokens.length > 1) {
+          const sw = subTokens.map((t) => countWordSyllableWeight(t));
+          const sumSw = sw.reduce((a, b) => a + b, 0) || 1;
+          const totalSegDur = segEnd != null ? (segEnd - seg.startSec) : Math.max(0.4, sumSw * 0.21);
+          let cur = seg.startSec;
+          subTokens.forEach((tok, ti) => {
+            const wDur = totalSegDur * (sw[ti] / sumSw);
+            enhancedWords.push({ text: tok, startSec: cur, endSec: cur + Math.max(0.08, wDur) });
+            cur += wDur;
+          });
+        }
       }
     }
 
+    const tokens = plainBody.split(/\s+/).filter(Boolean);
+    const sylWeight = tokens.reduce((acc, tok, idx) => {
+      const w = countWordSyllableWeight(tok);
+      return acc + (idx === tokens.length - 1 ? w * 1.22 : w);
+    }, 0);
+
     for (const ts of stamps) {
-      rawEntries.push({
+      events.push({
         timeSec: ts,
+        isBreak: false,
         text: plainBody,
-        words: enhancedWords.length ? enhancedWords : null,
+        tokens,
+        sylWeight,
+        words: enhancedWords.length ? enhancedWords.map((w) => ({ ...w })) : null,
       });
     }
   }
-  rawEntries.sort((a, b) => a.timeSec - b.timeSec);
 
-  for (let i = 0; i < rawEntries.length; i++) {
-    const item = rawEntries[i];
-    const nextTs = i + 1 < rawEntries.length ? rawEntries[i + 1].timeSec : item.timeSec + 4.2;
-    const dur = Math.max(0.75, Math.min(7.5, nextTs - item.timeSec - 0.08));
+  events.sort((a, b) => a.timeSec - b.timeSec || (a.isBreak === b.isBreak ? 0 : (a.isBreak ? -1 : 1)));
+
+  // Estimate tight-line vocal paces (sec per syllable weight) to handle tempo changes without stretching pauses
+  const rawPaces = new Array(events.length).fill(null);
+  for (let i = 0; i < events.length; i++) {
+    const item = events[i];
+    if (item.isBreak || item.sylWeight < 3.5) continue;
+    const nextTs = i + 1 < events.length ? events[i + 1].timeSec : null;
+    if (nextTs == null) continue;
+    const gap = nextTs - item.timeSec - 0.06;
+    if (gap >= 0.65 && gap <= 4.4) {
+      rawPaces[i] = Math.max(0.11, Math.min(0.36, gap / item.sylWeight));
+    }
+  }
+  const allPaces = rawPaces.filter((x) => x !== null).sort((a, b) => a - b);
+  const globalSecPerSyl = allPaces.length
+    ? allPaces[Math.floor(allPaces.length / 2)]
+    : 0.21;
+
+  const localSecPerSyl = (idx) => {
+    const local = [];
+    for (let j = Math.max(0, idx - 6); j <= Math.min(events.length - 1, idx + 6); j++) {
+      if (rawPaces[j] !== null) local.push(rawPaces[j]);
+    }
+    if (local.length >= 2) {
+      local.sort((a, b) => a - b);
+      return local[Math.floor(local.length / 2)];
+    }
+    return globalSecPerSyl;
+  };
+
+  const outLines = [];
+  for (let i = 0; i < events.length; i++) {
+    const item = events[i];
+    if (item.isBreak) continue;
+    const nextTs = i + 1 < events.length ? events[i + 1].timeSec : item.timeSec + 4.5;
+    const rawGap = Math.max(0.55, nextTs - item.timeSec - 0.06);
+    const pace = localSecPerSyl(i);
+    const estVocalDur = Math.max(0.65, item.sylWeight * pace + 0.16);
+    // Cap long instrumental gaps to the estimated phrase singing duration so words don't crawl at snail speed
+    const dur = rawGap > estVocalDur * 1.25
+      ? Math.max(0.65, Math.min(rawGap, estVocalDur * 1.18))
+      : rawGap;
     item.endSec = item.timeSec + dur;
+
     if (!item.words) {
-      const tokens = item.text.split(/\s+/).filter(Boolean);
-      const weights = tokens.map((t) => Math.max(1.5, t.length + 1.4));
+      const weights = item.tokens.map((tok, ti) => {
+        const w = countWordSyllableWeight(tok);
+        return ti === item.tokens.length - 1 ? w * 1.22 : w;
+      });
       const sumW = weights.reduce((a, b) => a + b, 0) || 1;
       let cursor = item.timeSec;
-      item.words = tokens.map((tok, idx) => {
+      item.words = item.tokens.map((tok, idx) => {
         const wDur = dur * (weights[idx] / sumW);
         const w = { text: tok, startSec: cursor, endSec: cursor + Math.max(0.08, wDur) };
         cursor += wDur;
@@ -3448,10 +3544,41 @@ function parseLrcLines(syncedText) {
       });
     } else if (item.words.length) {
       const lastW = item.words[item.words.length - 1];
-      lastW.endSec = Math.max(lastW.startSec + 0.25, Math.min(item.endSec, lastW.endSec));
+      const maxLastDur = Math.max(0.32, countWordSyllableWeight(lastW.text) * pace * 1.6);
+      lastW.endSec = Math.max(lastW.startSec + 0.18, Math.min(item.endSec, lastW.startSec + maxLastDur, lastW.endSec));
     }
+    outLines.push(item);
   }
-  return rawEntries;
+  return outLines;
+}
+
+function getLyricOffsetKey(track) {
+  return trackLyricsKey(track);
+}
+
+function loadTrackLyricOffset(track) {
+  try {
+    const raw = JSON.parse(localStorage.getItem('amorik_lyric_offsets') || '{}');
+    const val = Number(raw[getLyricOffsetKey(track)] || 0);
+    return Number.isFinite(val) ? Math.max(-15, Math.min(15, val)) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveTrackLyricOffset(track, sec) {
+  const clean = Math.round(Math.max(-15, Math.min(15, Number(sec) || 0)) * 10) / 10;
+  state.lyrics.syncOffsetSec = clean;
+  try {
+    const raw = JSON.parse(localStorage.getItem('amorik_lyric_offsets') || '{}');
+    const key = getLyricOffsetKey(track);
+    if (key) {
+      if (Math.abs(clean) < 0.05) delete raw[key];
+      else raw[key] = clean;
+      localStorage.setItem('amorik_lyric_offsets', JSON.stringify(raw));
+    }
+  } catch {}
+  return clean;
 }
 
 function trackLyricsKey(track) {
@@ -3466,6 +3593,7 @@ async function loadTrackLyrics(track, forceRefresh = false) {
     return state.lyrics.data;
   }
   state.lyrics.key = key;
+  state.lyrics.syncOffsetSec = loadTrackLyricOffset(track);
   state.lyrics.loading = true;
   state.lyrics.error = null;
   state.lyrics.parsedLines = [];
@@ -3504,10 +3632,10 @@ function renderLyricsBodyHtml() {
   const d = state.lyrics.data;
   const lines = state.lyrics.parsedLines || [];
   if (lines.length) {
-    const curSec = els.audioPlayer ? els.audioPlayer.currentTime || 0 : 0;
+    const curSec = (els.audioPlayer ? els.audioPlayer.currentTime || 0 : 0) + (state.lyrics.syncOffsetSec || 0);
     let activeIdx = -1;
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].timeSec <= curSec + 0.25) activeIdx = i;
+      if (lines[i].timeSec <= curSec + 0.06) activeIdx = i;
       else break;
     }
     state.lyrics.activeLineIdx = activeIdx;
@@ -3535,12 +3663,13 @@ function bindLyricsSeekClicks(container) {
     el.onclick = () => {
       const sec = Number(el.dataset.lyricSec);
       if (Number.isFinite(sec) && els.audioPlayer && state.player.currentTrack) {
-        try { els.audioPlayer.currentTime = sec; } catch {}
+        const audioSec = Math.max(0, sec - (state.lyrics.syncOffsetSec || 0));
+        try { els.audioPlayer.currentTime = audioSec; } catch {}
         if (els.audioPlayer.paused) {
           state.player.wantPlaying = true;
           els.audioPlayer.play().catch(() => {});
         }
-        updateSyncedLyricsHighlight(sec);
+        updateSyncedLyricsHighlight(audioSec);
       }
     };
   });
@@ -3597,12 +3726,13 @@ function scrollLyricsBoxToCurrent(box, smooth = false) {
   }
 }
 
-function updateSyncedLyricsHighlight(currentSec) {
+function updateSyncedLyricsHighlight(rawAudioSec) {
   const lines = state.lyrics.parsedLines;
   if (!lines || !lines.length) return;
+  const currentSec = rawAudioSec + (state.lyrics.syncOffsetSec || 0);
   let activeIdx = -1;
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].timeSec <= currentSec + 0.25) activeIdx = i;
+    if (lines[i].timeSec <= currentSec + 0.06) activeIdx = i;
     else break;
   }
   const lineChanged = activeIdx !== state.lyrics.activeLineIdx;
@@ -3659,17 +3789,30 @@ function setMobileLyricsVisible(show) {
   }
 }
 
+function formatSyncOffsetLabel(sec) {
+  const v = Math.round((Number(sec) || 0) * 10) / 10;
+  if (Math.abs(v) < 0.05) return '0с';
+  return `${v > 0 ? '+' : ''}${v.toFixed(1)}с`;
+}
+
 function renderMobileLyricsPanel() {
   const panel = els.mobileLyricsPanel;
   const tr = state.player.currentTrack;
   if (!panel || !tr) return;
   const srcName = state.lyrics.data && state.lyrics.data.source ? `Источник: ${esc(state.lyrics.data.source)}` : '';
+  const hasSynced = !!(state.lyrics.parsedLines && state.lyrics.parsedLines.length);
+  const offLbl = formatSyncOffsetLabel(state.lyrics.syncOffsetSec);
   panel.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:4px">
       <span style="font-size:11.5px;color:var(--text-secondary)">${srcName || 'Текст песни'}</span>
-      <div style="display:flex;gap:6px">
-        <button class="pill-secondary" id="mLyricRefreshBtn" style="padding:4px 10px;font-size:11.5px">Обновить</button>
-        ${tr.id && !tr.isExternal ? '<button class="pill-secondary" id="mLyricEditBtn" style="padding:4px 10px;font-size:11.5px">Редакт.</button>' : ''}
+      <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+        ${hasSynced ? `
+          <button class="pill-secondary" id="mLyricOffMinusBtn" title="Замедлить текст на 0.5с" style="padding:3px 7px;font-size:11px">-0.5с</button>
+          <span id="mLyricOffVal" style="font-size:11px;color:var(--text-secondary);min-width:28px;text-align:center">${offLbl}</span>
+          <button class="pill-secondary" id="mLyricOffPlusBtn" title="Ускорить текст на 0.5с" style="padding:3px 7px;font-size:11px">+0.5с</button>
+        ` : ''}
+        <button class="pill-secondary" id="mLyricRefreshBtn" style="padding:4px 9px;font-size:11.5px">Обновить</button>
+        ${tr.id && !tr.isExternal ? '<button class="pill-secondary" id="mLyricEditBtn" style="padding:4px 9px;font-size:11.5px">Редакт.</button>' : ''}
       </div>
     </div>
     <div id="mLyricsLinesWrap">${renderLyricsBodyHtml()}</div>
@@ -3678,6 +3821,13 @@ function renderMobileLyricsPanel() {
   bindLyricsScrollPause(panel);
   state.lyrics.userScrollUntil = 0;
   requestAnimationFrame(() => scrollLyricsBoxToCurrent(panel, false));
+  const bumpOffset = (delta) => {
+    const next = saveTrackLyricOffset(tr, (state.lyrics.syncOffsetSec || 0) + delta);
+    if ($('mLyricOffVal')) $('mLyricOffVal').textContent = formatSyncOffsetLabel(next);
+    if (els.audioPlayer) updateSyncedLyricsHighlight(els.audioPlayer.currentTime || 0);
+  };
+  if ($('mLyricOffMinusBtn')) $('mLyricOffMinusBtn').onclick = () => bumpOffset(-0.5);
+  if ($('mLyricOffPlusBtn')) $('mLyricOffPlusBtn').onclick = () => bumpOffset(0.5);
   if ($('mLyricRefreshBtn')) {
     $('mLyricRefreshBtn').onclick = () => {
       state.lyrics.loading = true;
@@ -3711,7 +3861,12 @@ async function openTrackLyricsModal(track, startEditing = false) {
         <div class="lyrics-modal-box" id="lyricsModalBox">${renderLyricsBodyHtml()}</div>
       `}
       <div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:12px">
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          ${!editMode && state.lyrics.parsedLines && state.lyrics.parsedLines.length ? `
+            <button class="pill-secondary" id="mLyricsOffMinusBtn" title="Текст позже (-0.5с)" style="padding:6px 10px;font-size:12px">-0.5с</button>
+            <span id="mLyricsOffVal" style="font-size:12px;color:var(--text-secondary);min-width:30px;text-align:center">${formatSyncOffsetLabel(state.lyrics.syncOffsetSec)}</span>
+            <button class="pill-secondary" id="mLyricsOffPlusBtn" title="Текст раньше (+0.5с)" style="padding:6px 10px;font-size:12px">+0.5с</button>
+          ` : ''}
           ${!editMode ? '<button class="pill-secondary" id="mLyricsRefreshBtn">Найти снова</button>' : ''}
           ${track.id && !track.isExternal ? `<button class="pill-secondary" id="mLyricsToggleEditBtn">${editMode ? 'Просмотр' : 'Редактировать'}</button>` : ''}
         </div>
@@ -3729,6 +3884,13 @@ async function openTrackLyricsModal(track, startEditing = false) {
       state.lyrics.userScrollUntil = 0;
       requestAnimationFrame(() => scrollLyricsBoxToCurrent(box, false));
       startLyricsAnimationLoop();
+      const bumpModalOffset = (delta) => {
+        const next = saveTrackLyricOffset(track, (state.lyrics.syncOffsetSec || 0) + delta);
+        if ($('mLyricsOffVal')) $('mLyricsOffVal').textContent = formatSyncOffsetLabel(next);
+        if (els.audioPlayer) updateSyncedLyricsHighlight(els.audioPlayer.currentTime || 0);
+      };
+      if ($('mLyricsOffMinusBtn')) $('mLyricsOffMinusBtn').onclick = () => bumpModalOffset(-0.5);
+      if ($('mLyricsOffPlusBtn')) $('mLyricsOffPlusBtn').onclick = () => bumpModalOffset(0.5);
     } else {
       stopLyricsAnimationLoop();
     }
@@ -4194,7 +4356,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row setting-row-col">
           <div>
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.8')})</div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.9')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
           </div>
           <div class="setting-row-actions">
@@ -4363,7 +4525,7 @@ async function openSettingsModal(initialTab = 'appearance') {
             }
             instBtn.classList.remove('hidden');
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.8'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.9'}`;
             instBtn.classList.add('hidden');
             if (notesBox) notesBox.classList.add('hidden');
           }
