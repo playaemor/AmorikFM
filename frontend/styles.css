@@ -866,11 +866,14 @@ body.has-backdrop .hero-header {
 /* Track Table */
 .track-table-wrap {
   padding: 0 20px;
+  width: 100%;
+  container-type: inline-size;
+  container-name: tracktable;
 }
 
 .track-table-head {
   display: grid;
-  grid-template-columns: 44px 1fr 140px 144px 56px;
+  grid-template-columns: 38px minmax(0, 1fr) 98px 136px 50px;
   align-items: center;
   gap: 12px;
   padding: 8px 14px;
@@ -885,7 +888,7 @@ body.has-backdrop .hero-header {
 
 .track-row {
   display: grid;
-  grid-template-columns: 44px 1fr 140px 144px 56px;
+  grid-template-columns: 38px minmax(0, 1fr) 98px 136px 50px;
   align-items: center;
   gap: 12px;
   padding: 8px 14px;
@@ -970,6 +973,7 @@ body.has-backdrop .hero-header {
   align-items: center;
   gap: 12px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .track-thumb {
@@ -1031,6 +1035,7 @@ body.has-backdrop .hero-header {
   align-items: center;
   gap: 6px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .badge {
@@ -2059,9 +2064,6 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
     bottom: 98px;
     z-index: 40;
   }
-  .track-table-head, .track-row {
-    grid-template-columns: 36px 1fr 110px 132px 52px;
-  }
   .desktop-only {
     display: none;
   }
@@ -2221,7 +2223,9 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
     display: none;
   }
   .track-table-head, .track-row {
-    grid-template-columns: 28px 1fr auto 42px;
+    grid-template-columns: 28px minmax(0, 1fr) auto 42px;
+    gap: 8px;
+    padding: 8px 8px;
   }
   .player-bar {
     grid-column: 1;
@@ -2331,4 +2335,37 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
 .picker-pl-count {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+/* Prevent column overlap when main-view pane is narrowed (e.g. Queue Drawer open) */
+@container tracktable (max-width: 659px) {
+  .track-table-head,
+  .track-row {
+    grid-template-columns: 32px minmax(140px, 1fr) 86px auto 46px;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+  .track-thumb {
+    width: 38px;
+    height: 38px;
+  }
+  .track-actions-col .icon-btn {
+    padding: 4px;
+  }
+}
+
+@container tracktable (max-width: 539px) {
+  .track-table-head .col-source,
+  .track-row .track-source-col {
+    display: none;
+  }
+  .track-table-head,
+  .track-row {
+    grid-template-columns: 28px minmax(0, 1fr) auto 42px;
+    gap: 8px;
+    padding: 8px;
+  }
+  .track-actions-col .icon-btn {
+    padding: 4px;
+  }
 }

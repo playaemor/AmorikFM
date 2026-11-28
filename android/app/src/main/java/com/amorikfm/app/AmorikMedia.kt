@@ -385,7 +385,7 @@ class AmorikMedia(
             .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.3").build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.4").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
@@ -517,7 +517,7 @@ class AmorikMedia(
         val req = Request.Builder()
             .url("https://api-partner.spotify.com/pathfinder/v2/query")
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", "AmorikFM/2.1.3")
+            .header("User-Agent", "AmorikFM/2.1.4")
             .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val pfClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
@@ -685,7 +685,7 @@ class AmorikMedia(
     }
 
     private fun fetchYandexJson(url: String): JSONObject {
-        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.3").header("Accept", "application/json").build()
+        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.4").header("Accept", "application/json").build()
         val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
         ymClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -707,7 +707,7 @@ class AmorikMedia(
                 try {
                     val body = FormBody.Builder().add("track-ids", chunk.joinToString(",")).build()
                     val req = Request.Builder().url("https://api.music.yandex.net/tracks")
-                        .header("User-Agent", "AmorikFM/2.1.3").post(body).build()
+                        .header("User-Agent", "AmorikFM/2.1.4").post(body).build()
                     ymClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("result")

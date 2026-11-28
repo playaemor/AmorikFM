@@ -3256,7 +3256,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row">
           <div>
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.3')})</div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.4')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
@@ -3395,7 +3395,7 @@ async function openSettingsModal(initialTab = 'appearance') {
             }
             instBtn.classList.remove('hidden');
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.3'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.4'}`;
             instBtn.classList.add('hidden');
           }
         } catch (err) {
