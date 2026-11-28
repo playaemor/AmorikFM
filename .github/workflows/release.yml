@@ -52,7 +52,7 @@ jobs:
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "2.1.11"
+          $ver = "2.1.12"
           if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $ver = $matches[1] }
           $root = (Get-Location).Path
           $lines = @(

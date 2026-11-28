@@ -290,8 +290,10 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .player-bar {
   border: 1px solid var(--border-subtle);
 }
 
-body.has-backdrop.glass-enabled:not(.perf-mode) .track-row:hover {
-  background: rgba(255, 255, 255, 0.09);
+@media (hover: hover) and (pointer: fine) {
+  html:not(.is-touch-device) body.has-backdrop.glass-enabled:not(.perf-mode) .track-row:hover {
+    background: rgba(255, 255, 255, 0.09);
+  }
 }
 
 /* Performance Mode: zero blur, zero animations, zero video */
@@ -936,10 +938,7 @@ body.has-backdrop .hero-header {
   padding: 8px 14px;
   border-radius: var(--radius-sm);
   cursor: default;
-}
-
-.track-row:hover {
-  background: var(--bg-hover);
+  -webkit-tap-highlight-color: transparent;
 }
 
 .track-row.playing {
@@ -976,13 +975,19 @@ body.has-backdrop .hero-header {
   display: none;
 }
 
-.track-row:hover .track-num-text,
-.track-row:hover .eq-bars {
-  display: none;
-}
+@media (hover: hover) and (pointer: fine) {
+  html:not(.is-touch-device) .track-row:hover {
+    background: var(--bg-hover);
+  }
 
-.track-row:hover .track-row-play-btn {
-  display: flex;
+  html:not(.is-touch-device) .track-row:hover .track-num-text,
+  html:not(.is-touch-device) .track-row:hover .eq-bars {
+    display: none;
+  }
+
+  html:not(.is-touch-device) .track-row:hover .track-row-play-btn {
+    display: flex;
+  }
 }
 
 .eq-bars {
@@ -1169,9 +1174,14 @@ body.has-backdrop .hero-header {
   transition: opacity 0.12s;
 }
 
-.track-row:hover .row-hover-only,
 .track-row.playing .row-hover-only {
   opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  html:not(.is-touch-device) .track-row:hover .row-hover-only {
+    opacity: 1;
+  }
 }
 
 .track-dur-col {
@@ -1304,11 +1314,6 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
   gap: 10px;
 }
 
-.feed-card:hover {
-  background: var(--bg-hover);
-  transform: translateY(-2px);
-}
-
 .feed-thumb-wrap {
   position: relative;
   width: 100%;
@@ -1316,6 +1321,7 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
   border-radius: 8px;
   overflow: hidden;
   background: var(--bg-active);
+  cursor: pointer;
 }
 
 .feed-thumb-wrap img {
@@ -1379,10 +1385,21 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
   padding: 10px 12px;
   border-radius: var(--radius-md);
   background: rgba(128, 128, 140, 0.06);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
 }
 
-.search-result-card:hover {
-  background: var(--bg-hover);
+@media (hover: hover) and (pointer: fine) {
+  html:not(.is-touch-device) .feed-card:hover {
+    background: var(--bg-hover);
+    transform: translateY(-2px);
+  }
+  html:not(.is-touch-device) .search-result-card:hover {
+    background: var(--bg-hover);
+  }
+  html:not(.is-touch-device) .queue-item:hover {
+    background: var(--bg-hover);
+  }
 }
 
 .result-thumb {
@@ -1502,9 +1519,7 @@ body.has-backdrop.glass-enabled:not(.perf-mode) .glass-card {
   padding: 7px 8px;
   border-radius: var(--radius-sm);
   cursor: pointer;
-}
-.queue-item:hover {
-  background: var(--bg-hover);
+  -webkit-tap-highlight-color: transparent;
 }
 .queue-item img {
   width: 38px;
@@ -2770,4 +2785,37 @@ body.perf-mode .lyrics-modal-box {
   .track-actions-col .icon-btn {
     padding: 4px;
   }
+}
+
+/* Mobile / touch interaction: instant 1-tap feedback without sticky desktop hover */
+html.is-touch-device .track-row,
+html.is-touch-device .feed-thumb-wrap,
+html.is-touch-device .search-result-card,
+html.is-touch-device .queue-item,
+html.is-touch-device .pl-catalog-card,
+html.is-touch-device .mobile-nav-btn,
+html.is-touch-device .icon-btn,
+html.is-touch-device .ctrl-btn,
+html.is-touch-device .pill-cta,
+html.is-touch-device .pill-secondary {
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html.is-touch-device .track-row .row-hover-only {
+  opacity: 1;
+}
+
+html.is-touch-device .track-row:active,
+html.is-touch-device .search-result-card:active,
+html.is-touch-device .queue-item:active {
+  background: rgba(128, 128, 140, 0.22) !important;
+  transform: scale(0.988);
+  transition: transform 0.06s ease-out, background 0.06s ease-out;
+}
+
+html.is-touch-device .feed-thumb-wrap:active {
+  transform: scale(0.98);
+  transition: transform 0.06s ease-out;
 }

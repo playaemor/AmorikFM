@@ -1,5 +1,29 @@
 'use strict';
 
+function isTouchPrimaryDevice() {
+  return Boolean(
+    window.AmorikNative
+    || (window.matchMedia && window.matchMedia('(hover: none), (pointer: coarse)').matches)
+    || ((navigator.maxTouchPoints || 0) > 0 && /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || ''))
+  );
+}
+
+function syncTouchDeviceClass() {
+  document.documentElement.classList.toggle('is-touch-device', isTouchPrimaryDevice());
+}
+
+function isSingleTapTrackEvent(pointerType) {
+  if (pointerType === 'touch' || pointerType === 'pen') return true;
+  if (pointerType === 'mouse') return false;
+  return isTouchPrimaryDevice();
+}
+
+syncTouchDeviceClass();
+if (window.matchMedia) {
+  const mq = window.matchMedia('(hover: none), (pointer: coarse)');
+  if (typeof mq.addEventListener === 'function') mq.addEventListener('change', syncTouchDeviceClass);
+}
+
 const THEMES = [
   { id: 'amorik', name: 'Amorik Teal', color: '#00e5a3' },
   { id: 'obsidian', name: 'Obsidian', color: '#3b82f6' },
@@ -2315,6 +2339,7 @@ const TRACK_TABLE_PAGE_SIZE = 200;
 function renderTrackRowsSliceHtml(tracks, startIdx, endIdx, draggable) {
   const curId = state.player.currentTrack && !state.player.currentTrack.isExternal ? state.player.currentTrack.id : null;
   const eqPaused = !state.player.playing;
+  const allowDrag = Boolean(draggable) && !isTouchPrimaryDevice();
   return tracks
     .slice(startIdx, endIdx)
     .map((t, offset) => {
@@ -2331,7 +2356,7 @@ function renderTrackRowsSliceHtml(tracks, startIdx, endIdx, draggable) {
             : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>');
 
       return `
-        <div class="track-row ${isPlaying ? 'playing' : ''}" data-track-id="${t.id}" ${draggable ? 'draggable="true"' : ''}>
+        <div class="track-row ${isPlaying ? 'playing' : ''}" data-track-id="${t.id}" ${allowDrag ? 'draggable="true"' : ''}>
           <div class="track-num-col">
             <div class="eq-bars ${eqPaused ? 'paused' : ''}"><span></span><span></span><span></span><span></span></div>
             <span class="track-num-text">${idx + 1}</span>
@@ -2416,7 +2441,27 @@ function renderTrackTableHtml(tracks, draggable, sortKey = 'custom') {
 
 function bindTrackRowElement(row, tracks, trackMap, draggable, playlistId, playCtx) {
   const id = Number(row.dataset.trackId);
-  row.ondblclick = () => playTrackFromList(id, tracks, playCtx);
+  let lastPointerType = '';
+  let touchActivatedAt = 0;
+
+  row.onpointerdown = (e) => {
+    lastPointerType = e.pointerType || '';
+  };
+
+  row.onclick = (e) => {
+    if (e.target && e.target.closest('button, a, input, select, textarea')) return;
+    const pType = e.pointerType || lastPointerType;
+    if (!isSingleTapTrackEvent(pType)) return;
+    touchActivatedAt = Date.now();
+    playTrackFromList(id, tracks, playCtx);
+  };
+
+  row.ondblclick = (e) => {
+    if (e.target && e.target.closest('button, a, input, select, textarea')) return;
+    const pType = e.pointerType || lastPointerType;
+    if (isSingleTapTrackEvent(pType) || (Date.now() - touchActivatedAt) < 600) return;
+    playTrackFromList(id, tracks, playCtx);
+  };
   const playBtn = row.querySelector('.track-row-play-btn');
   if (playBtn) playBtn.onclick = (e) => { e.stopPropagation(); playTrackFromList(id, tracks, playCtx); };
 
@@ -2450,7 +2495,7 @@ function bindTrackRowElement(row, tracks, trackMap, draggable, playlistId, playC
     if (tr) openTrackContextMenu(tr, e.clientX, e.clientY, playlistId);
   };
 
-  if (draggable && playlistId) {
+  if (draggable && playlistId && !isTouchPrimaryDevice()) {
     row.ondragstart = () => { state.dragTrackId = id; };
     row.ondragover = (e) => { e.preventDefault(); row.classList.add('drag-over'); };
     row.ondragleave = () => row.classList.remove('drag-over');
@@ -2696,7 +2741,7 @@ function renderFeedGrid() {
       const added = state.feed.addedKeys.has(k);
       const thumb = extThumbSrc(item.thumbnail);
       return `
-        <div class="feed-card" data-fkey="${esc(k)}">
+        <div class="feed-card" data-fkey="${esc(k)}" data-fidx="${idx}">
           <div class="feed-thumb-wrap">
             ${thumb ? `<img src="${esc(thumb)}" loading="lazy" alt="" />` : ''}
             <div class="feed-thumb-badge">${sourceBadge(item.platform)}</div>
@@ -2716,11 +2761,15 @@ function renderFeedGrid() {
     })
     .join('');
 
-  grid.querySelectorAll('[data-ext-play]').forEach((btn) => {
-    btn.onclick = () => playExternalItem(state.feed.items, Number(btn.dataset.fidx));
+  grid.querySelectorAll('.feed-card[data-fidx]').forEach((card) => {
+    card.onclick = (e) => {
+      if (e.target && e.target.closest('[data-fadd], a, input, select, textarea')) return;
+      playExternalItem(state.feed.items, Number(card.dataset.fidx));
+    };
   });
   grid.querySelectorAll('[data-fadd]').forEach((btn) => {
-    btn.onclick = () => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
       const item = state.feed.items.find((x) => entryKey(x) === btn.dataset.fadd);
       if (item) {
         openAddToPlaylistModal(item, {
@@ -3135,7 +3184,7 @@ function renderSearchResults() {
       const added = state.search.addedKeys.has(k);
       const thumb = extThumbSrc(item.thumbnail);
       return `
-        <div class="search-result-card">
+        <div class="search-result-card" data-sidx="${idx}">
           ${thumb ? `<img class="result-thumb" src="${esc(thumb)}" loading="lazy" alt="" />` : '<div class="result-thumb"></div>'}
           <div class="result-meta">
             <div class="result-title">${esc(item.title)}</div>
@@ -3159,11 +3208,18 @@ function renderSearchResults() {
     })
     .join('');
 
+  box.querySelectorAll('.search-result-card[data-sidx]').forEach((card) => {
+    card.onclick = (e) => {
+      if (e.target && e.target.closest('button, a, input, select, textarea')) return;
+      playExternalItem(state.search.items, Number(card.dataset.sidx));
+    };
+  });
   box.querySelectorAll('[data-ext-play]').forEach((btn) => {
-    btn.onclick = () => playExternalItem(state.search.items, Number(btn.dataset.sidx));
+    btn.onclick = (e) => { e.stopPropagation(); playExternalItem(state.search.items, Number(btn.dataset.sidx)); };
   });
   box.querySelectorAll('[data-sadd]').forEach((btn) => {
-    btn.onclick = () => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
       const item = state.search.items.find((x) => entryKey(x) === btn.dataset.sadd);
       if (item) {
         openAddToPlaylistModal(item, {
@@ -4356,7 +4412,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row setting-row-col">
           <div>
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.11')})</div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.12')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
           </div>
           <div class="setting-row-actions">
@@ -4525,7 +4581,7 @@ async function openSettingsModal(initialTab = 'appearance') {
             }
             instBtn.classList.remove('hidden');
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.11'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.12'}`;
             instBtn.classList.add('hidden');
             if (notesBox) notesBox.classList.add('hidden');
           }
