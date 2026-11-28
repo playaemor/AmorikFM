@@ -1,0 +1,3193 @@
+'use strict';
+
+const THEMES = [
+  { id: 'amorik', name: 'Amorik Teal', color: '#00e5a3' },
+  { id: 'obsidian', name: 'Obsidian', color: '#3b82f6' },
+  { id: 'amber', name: 'Amber Vinyl', color: '#f59e0b' },
+  { id: 'crimson', name: 'Crimson', color: '#e11d48' },
+  { id: 'violet', name: 'Royal Violet', color: '#a855f7' },
+  { id: 'emerald', name: 'Emerald Night', color: '#1db954' },
+  { id: 'cyber', name: 'Cyber Neon', color: '#ec4899' },
+  { id: 'arctic', name: 'Arctic Light', color: '#0ea5e9' },
+  { id: 'custom', name: 'Своя тема', color: 'linear-gradient(135deg, #00e5a3, #3b82f6, #ec4899)' },
+];
+
+const FEED_CATEGORIES = [
+  { id: 'for_you', label: 'Для тебя' },
+  { id: 'trends', label: 'Тренды' },
+  { id: 'rus', label: 'Русская музыка' },
+  { id: 'indie', label: 'Инди' },
+  { id: 'phonk', label: 'Фонк и электроника' },
+  { id: 'anime', label: 'Аниме OST' },
+  { id: 'lofi', label: 'Lo-Fi' },
+];
+
+const state = {
+  prefs: {
+    theme: localStorage.getItem('amorik_theme') || 'amorik',
+    customColors: loadStoredCustomColors(),
+    videoBgMode: localStorage.getItem('amorik_video_bg') || 'auto',
+    glassBlur: localStorage.getItem('amorik_glass_blur') !== '0',
+    perfMode: localStorage.getItem('amorik_perf_mode') === '1',
+    autoDownload: localStorage.getItem('amorik_auto_dl') === '1',
+    dataSaver: localStorage.getItem('amorik_data_saver') === '1',
+  },
+  customBgUrl: null,
+  serverSettings: null,
+  playlists: [],
+  activeView: 'playlist', // 'playlist' | 'feed' | 'discover' | 'liked' | 'all'
+  activePlaylistId: null,
+  activePlaylist: null,
+  tracksList: [],
+  filterQuery: '',
+  queueDrawerOpen: false,
+  batchJob: null,
+  batchPollTimer: null,
+  downloadingIds: new Set(),
+  feed: {
+    category: 'for_you',
+    platform: 'all',
+    items: [],
+    page: 0,
+    loading: false,
+    hasMore: true,
+    addedKeys: new Set(),
+    addingKeys: new Set(),
+  },
+  search: {
+    query: '',
+    platform: 'all',
+    items: [],
+    page: 0,
+    loading: false,
+    hasMore: false,
+    addedKeys: new Set(),
+    addingKeys: new Set(),
+  },
+  player: {
+    queue: [],
+    order: [],
+    cursor: -1,
+    currentTrack: null,
+    playing: false,
+    shuffle: false,
+    repeat: 'off', // 'off' | 'all' | 'one'
+    volume: loadStoredVolume(),
+    lastVolume: 0.85,
+    muted: false,
+    seeking: false,
+    hasVideoBg: false,
+    videoTrackId: null,
+    videoReqSeq: 0,
+  },
+  contextTrack: null,
+  dragTrackId: null,
+  uploadTargetPlaylistId: null,
+  coverTargetPlaylistId: null,
+  feedObserver: null,
+};
+
+const els = {};
+
+function loadStoredVolume() {
+  let v = parseFloat(localStorage.getItem('amorik_volume') || '0.85');
+  if (!Number.isFinite(v)) return 0.85;
+  if (v > 1) v = v / 100;
+  return Math.max(0, Math.min(1, v));
+}
+
+function loadStoredCustomColors() {
+  try {
+    const raw = localStorage.getItem('amorik_custom_colors');
+    if (raw) {
+      const p = JSON.parse(raw);
+      return {
+        accent: p.accent || '#00e5a3',
+        bg_base: p.bg_base || '#0e1218',
+        bg_elevated: p.bg_elevated || '#161c26',
+        text_primary: p.text_primary || '#f3f6fb',
+      };
+    }
+  } catch {}
+  return {
+    accent: '#00e5a3',
+    bg_base: '#0e1218',
+    bg_elevated: '#161c26',
+    text_primary: '#f3f6fb',
+  };
+}
+
+function $(id) {
+  return document.getElementById(id);
+}
+
+function initEls() {
+  const ids = [
+    'bgCustomImg', 'bgVideo', 'navHomeBtn', 'navFeedBtn', 'navDiscoverBtn',
+    'navLikedBtn', 'navAllBtn', 'uploadLocalBtn', 'createPlaylistBtn',
+    'playlistSidebarList', 'globalFilterInput', 'clearGlobalSearchBtn',
+    'perfModeBtn', 'settingsBtn', 'transferBtn', 'transferBtnLabel',
+    'quickAddMediaBtn', 'viewContent',
+    'queueDrawer', 'closeQueueBtn', 'clearQueueBtn', 'queueNowPlaying',
+    'queueList', 'playerNowTap', 'playerCover', 'playerCoverFallback',
+    'playerTitle', 'playerArtist', 'playerSourceTag', 'playerLikeBtn',
+    'shuffleBtn', 'prevBtn', 'playPauseBtn', 'playIcon', 'pauseIcon',
+    'playerSpinner', 'nextBtn', 'repeatBtn', 'repeatOneBadge',
+    'currentTimeLabel', 'seekSlider', 'durationLabel', 'videoBgQuickBtn',
+    'queueToggleBtn', 'muteBtn', 'volIconHigh', 'volIconMute', 'volumeSlider',
+    'mobilePlayerSheet', 'closeMobileSheetBtn', 'mobileSheetLikeBtn',
+    'mobileSheetCover', 'mobileSheetTitle', 'mobileSheetArtist',
+    'mobileSeekSlider', 'mobileCurTime', 'mobileDurTime', 'mShuffleBtn',
+    'mPrevBtn', 'mPlayBtn', 'mNextBtn', 'mRepeatBtn', 'localAudioFileInput',
+    'playlistCoverInput', 'customBgInput', 'profileFileInput', 'modalBackdrop',
+    'modalDialog', 'contextMenu', 'toastStack', 'audioPlayer',
+  ];
+  for (const id of ids) {
+    els[id] = $(id);
+  }
+}
+
+// =========================================================================
+// Utilities
+// =========================================================================
+
+function esc(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+function fmtMs(ms) {
+  if (!ms || ms <= 0) return '0:00';
+  return fmtTime(ms / 1000);
+}
+
+function fmtTotalDuration(ms) {
+  const sec = Math.max(0, Math.floor((ms || 0) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (h > 0) return `${h} ч ${m} мин`;
+  return `${m} мин`;
+}
+
+function pluralTracks(n) {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${n} трек`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} трека`;
+  return `${n} треков`;
+}
+
+function hexToRgb(hex) {
+  const clean = String(hex || '').replace('#', '').trim();
+  const full = clean.length === 3
+    ? clean.split('').map((c) => c + c).join('')
+    : clean.padEnd(6, '0').slice(0, 6);
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return { r: 16, g: 22, b: 32 };
+  return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 };
+}
+
+function luminance(hex) {
+  const { r, g, b } = hexToRgb(hex);
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+}
+
+function adjustHex(hex, delta) {
+  const { r, g, b } = hexToRgb(hex);
+  const clamp = (v) => Math.max(0, Math.min(255, v + delta));
+  return `#${[clamp(r), clamp(g), clamp(b)].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function sourceBadge(src) {
+  const s = String(src || '').toLowerCase();
+  if (s === 'youtube') return '<span class="badge badge-yt">YouTube</span>';
+  if (s === 'soundcloud') return '<span class="badge badge-sc">SoundCloud</span>';
+  if (s === 'spotify_seed' || s === 'spotify_import') return '<span class="badge badge-sp">Spotify</span>';
+  return '<span class="badge badge-local">Файл</span>';
+}
+
+function sourceLabel(src) {
+  const s = String(src || '').toLowerCase();
+  if (s === 'youtube') return 'YouTube';
+  if (s === 'soundcloud') return 'SoundCloud';
+  if (s === 'spotify_seed' || s === 'spotify_import') return 'Spotify';
+  return 'Файл';
+}
+
+function coverSrc(track) {
+  if (!track) return '';
+  if (track.cover_url) {
+    if (track.cover_url.startsWith('/api/') || track.cover_url.startsWith('http')) {
+      return track.cover_url;
+    }
+    return track.cover_url;
+  }
+  if (track.cover_remote_url) {
+    return `/api/media/cover-proxy?url=${encodeURIComponent(track.cover_remote_url)}`;
+  }
+  return '';
+}
+
+function extThumbSrc(url) {
+  if (!url) return '';
+  if (url.startsWith('/api/')) return url;
+  return `/api/media/cover-proxy?url=${encodeURIComponent(url)}`;
+}
+
+function entryKey(item) {
+  return `${item.platform || 'yt'}:${item.source_id || item.source_url || item.title}`;
+}
+
+function toast(msg, kind = 'ok') {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  els.toastStack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity 0.25s';
+    setTimeout(() => el.remove(), 260);
+  }, 3400);
+}
+
+async function api(url, opts = {}) {
+  const init = {
+    method: opts.method || 'GET',
+    headers: { ...(opts.headers || {}) },
+  };
+  if (opts.body !== undefined) {
+    if (opts.body instanceof FormData) {
+      init.body = opts.body;
+    } else {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+  }
+  const resp = await fetch(url, init);
+  const ct = resp.headers.get('content-type') || '';
+  const data = ct.includes('application/json') ? await resp.json() : await resp.text();
+  if (!resp.ok) {
+    const errMsg = (data && data.error) || (typeof data === 'string' && data) || `Ошибка ${resp.status}`;
+    throw new Error(errMsg);
+  }
+  return data;
+}
+
+// =========================================================================
+// Themes, Custom Colors, Custom Background, Performance Mode
+// =========================================================================
+
+const CUSTOM_CSS_VARS = [
+  '--accent', '--accent-hover', '--accent-fg', '--bg-black', '--bg-base',
+  '--bg-elevated', '--bg-hover', '--bg-active', '--bg-glass-panel',
+  '--bg-glass-bar', '--text-primary', '--text-secondary', '--border-subtle', '--hero-color',
+];
+
+function applyCustomThemeVars(enable) {
+  const rootStyle = document.documentElement.style;
+  if (!enable) {
+    for (const v of CUSTOM_CSS_VARS) rootStyle.removeProperty(v);
+    return;
+  }
+  const c = state.prefs.customColors || loadStoredCustomColors();
+  const isLight = luminance(c.bg_base) > 0.55;
+  const baseRgb = hexToRgb(c.bg_base);
+  const elevRgb = hexToRgb(c.bg_elevated);
+  const step = isLight ? -14 : 14;
+
+  rootStyle.setProperty('--accent', c.accent);
+  rootStyle.setProperty('--accent-hover', adjustHex(c.accent, isLight ? -18 : 22));
+  rootStyle.setProperty('--accent-fg', luminance(c.accent) > 0.62 ? '#0a0e14' : '#ffffff');
+  rootStyle.setProperty('--bg-black', adjustHex(c.bg_base, isLight ? -12 : -8));
+  rootStyle.setProperty('--bg-base', c.bg_base);
+  rootStyle.setProperty('--bg-elevated', c.bg_elevated);
+  rootStyle.setProperty('--bg-hover', adjustHex(c.bg_elevated, step));
+  rootStyle.setProperty('--bg-active', adjustHex(c.bg_elevated, step * 2));
+  rootStyle.setProperty('--bg-glass-panel', `rgba(${baseRgb.r}, ${baseRgb.g}, ${baseRgb.b}, 0.36)`);
+  rootStyle.setProperty('--bg-glass-bar', `rgba(${elevRgb.r}, ${elevRgb.g}, ${elevRgb.b}, 0.48)`);
+  rootStyle.setProperty('--text-primary', c.text_primary);
+  rootStyle.setProperty('--text-secondary', isLight ? '#475569' : '#aeb8c9');
+  rootStyle.setProperty('--border-subtle', isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.12)');
+  rootStyle.setProperty('--hero-color', c.bg_elevated);
+}
+
+function applyVisualPrefs() {
+  const theme = state.prefs.theme || 'amorik';
+  document.documentElement.setAttribute('data-theme', theme === 'custom' ? 'amorik' : theme);
+  applyCustomThemeVars(theme === 'custom');
+
+  const perf = !!state.prefs.perfMode;
+  const glass = !!state.prefs.glassBlur;
+  const hasCustomBg = !!state.customBgUrl;
+  const hasVideo = !!state.player.hasVideoBg && !perf && state.prefs.videoBgMode !== 'off';
+  const hasBackdrop = hasCustomBg || hasVideo;
+
+  document.body.classList.toggle('perf-mode', perf);
+  document.body.classList.toggle('glass-enabled', glass);
+  document.body.classList.toggle('has-custom-bg', hasCustomBg);
+  document.body.classList.toggle('has-video-bg', hasVideo);
+  document.body.classList.toggle('has-backdrop', hasBackdrop);
+
+  if (els.bgCustomImg) {
+    if (hasCustomBg) {
+      if (els.bgCustomImg.getAttribute('data-url') !== state.customBgUrl) {
+        els.bgCustomImg.src = state.customBgUrl;
+        els.bgCustomImg.setAttribute('data-url', state.customBgUrl);
+      }
+      els.bgCustomImg.classList.remove('hidden');
+    } else {
+      els.bgCustomImg.classList.add('hidden');
+      els.bgCustomImg.removeAttribute('src');
+      els.bgCustomImg.removeAttribute('data-url');
+    }
+  }
+
+  if (els.perfModeBtn) {
+    els.perfModeBtn.classList.toggle('active-accent', perf);
+    els.perfModeBtn.setAttribute('aria-pressed', String(perf));
+  }
+
+  localStorage.setItem('amorik_theme', theme);
+  localStorage.setItem('amorik_custom_colors', JSON.stringify(state.prefs.customColors));
+  localStorage.setItem('amorik_video_bg', state.prefs.videoBgMode);
+  localStorage.setItem('amorik_glass_blur', glass ? '1' : '0');
+  localStorage.setItem('amorik_perf_mode', perf ? '1' : '0');
+  localStorage.setItem('amorik_auto_dl', state.prefs.autoDownload ? '1' : '0');
+  localStorage.setItem('amorik_data_saver', state.prefs.dataSaver ? '1' : '0');
+
+  updateVideoQuickButton();
+}
+
+function updateVideoQuickButton() {
+  const btn = els.videoBgQuickBtn;
+  if (!btn) return;
+  const tr = state.player.currentTrack;
+  if (!tr || tr.source_type !== 'youtube') {
+    btn.classList.add('hidden');
+    return;
+  }
+  btn.classList.remove('hidden');
+  const active = state.player.hasVideoBg && state.prefs.videoBgMode !== 'off' && !state.prefs.perfMode;
+  btn.classList.toggle('active-accent', active);
+}
+
+async function saveServerSettings(patch) {
+  try {
+    const s = await api('/api/settings', { method: 'PUT', body: patch });
+    applySettingsPayload(s);
+    return s;
+  } catch (err) {
+    toast(err.message || 'Не удалось сохранить настройки', 'err');
+    return null;
+  }
+}
+
+function applySettingsPayload(s) {
+  if (!s) return;
+  state.serverSettings = s;
+  if (typeof s.auto_download === 'boolean') state.prefs.autoDownload = s.auto_download;
+  if (typeof s.data_saver === 'boolean') state.prefs.dataSaver = s.data_saver;
+  if (s.video_bg_mode) state.prefs.videoBgMode = s.video_bg_mode;
+  if (typeof s.glass_blur === 'boolean') state.prefs.glassBlur = s.glass_blur;
+  if (typeof s.perf_mode === 'boolean') state.prefs.perfMode = s.perf_mode;
+  if (s.theme) state.prefs.theme = s.theme;
+  if (s.custom_colors) state.prefs.customColors = s.custom_colors;
+  state.customBgUrl = s.custom_bg_url || null;
+  applyVisualPrefs();
+}
+
+// =========================================================================
+// Portable JSON Profile Transfer (Export / Import between devices)
+// =========================================================================
+
+const transferOpts = {
+  mode: 'merge',
+  applyTheme: true,
+};
+
+async function importProfilePayload(snapshotObj, mode, applyTheme) {
+  const res = await api('/api/profile/import', {
+    method: 'POST',
+    body: {
+      mode,
+      apply_theme: applyTheme,
+      snapshot: snapshotObj,
+    },
+  });
+  if (applyTheme) {
+    try {
+      const freshSettings = await api('/api/settings');
+      applySettingsPayload(freshSettings);
+    } catch {}
+  }
+  await loadPlaylists();
+  state.activePlaylistId = null;
+  await switchView('playlist');
+  closeModal();
+  toast(
+    `Перенесено: ${res.added_playlists || 0} плейлистов, ${res.added_tracks || 0} треков`,
+    'ok'
+  );
+}
+
+async function copyTextSafe(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {}
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  return ok;
+}
+
+function openTransferModal() {
+  showModal(`
+    <div class="modal-title">Перенос медиатеки</div>
+
+    <div class="glass-card" style="padding:16px;margin-bottom:14px">
+      <div style="font-size:14px;font-weight:700;margin-bottom:8px">Выгрузить</div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);margin-bottom:12px;cursor:pointer">
+        <input type="checkbox" id="trExportTheme" checked />
+        <span>Включить тему и цвета</span>
+      </label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="pill-cta" id="trDownloadJsonBtn">Скачать файл JSON</button>
+        <button class="pill-secondary" id="trCopyJsonBtn">Копировать текст</button>
+      </div>
+    </div>
+
+    <div class="glass-card" style="padding:16px">
+      <div style="font-size:14px;font-weight:700;margin-bottom:10px">Загрузить</div>
+      <div class="modal-field" style="margin-bottom:10px">
+        <label>Режим переноса</label>
+        <select class="select-input" id="trImportMode">
+          <option value="merge">Добавить и объединить с текущими</option>
+          <option value="replace">Заменить текущую медиатеку целиком</option>
+        </select>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);margin-bottom:12px;cursor:pointer">
+        <input type="checkbox" id="trApplyTheme" checked />
+        <span>Применить оформление из профиля</span>
+      </label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+        <button class="pill-cta" id="trPickFileBtn">Выбрать файл JSON</button>
+      </div>
+      <details style="font-size:12.5px;color:var(--text-secondary)">
+        <summary style="cursor:pointer;font-weight:600">Или вставить скопированный текст JSON</summary>
+        <textarea class="textarea-input" id="trPasteArea" style="margin-top:8px;min-height:86px" placeholder='{"app":"AmorikFM","playlists":[...]}'></textarea>
+        <div style="margin-top:8px;text-align:right">
+          <button class="pill-secondary" id="trImportTextBtn">Импортировать текст</button>
+        </div>
+      </details>
+    </div>
+
+    <div class="modal-actions">
+      <button class="pill-secondary" id="trCloseBtn">Закрыть</button>
+    </div>
+  `);
+
+  $('trCloseBtn').onclick = closeModal;
+  $('trDownloadJsonBtn').onclick = () => {
+    const inc = $('trExportTheme').checked ? 'true' : 'false';
+    const a = document.createElement('a');
+    a.href = `/api/profile/export?include_theme=${inc}`;
+    a.download = `amorikfm-profile-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast('Профиль выгружается в файл (.json)', 'ok');
+  };
+
+  $('trCopyJsonBtn').onclick = async () => {
+    try {
+      const inc = $('trExportTheme').checked ? 'true' : 'false';
+      const snap = await api(`/api/profile/export?include_theme=${inc}`);
+      const copied = await copyTextSafe(JSON.stringify(snap));
+      toast(copied ? 'Профиль скопирован в буфер обмена' : 'Не удалось скопировать в буфер', copied ? 'ok' : 'err');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  $('trPickFileBtn').onclick = () => {
+    transferOpts.mode = $('trImportMode').value;
+    transferOpts.applyTheme = $('trApplyTheme').checked;
+    els.profileFileInput.click();
+  };
+
+  $('trImportTextBtn').onclick = async () => {
+    const raw = $('trPasteArea').value.trim();
+    if (!raw) return toast('Вставьте текст профиля JSON', 'err');
+    try {
+      const parsed = JSON.parse(raw);
+      await importProfilePayload(
+        parsed,
+        $('trImportMode').value,
+        $('trApplyTheme').checked
+      );
+    } catch (err) {
+      toast(err.message || 'Некорректный формат JSON', 'err');
+    }
+  };
+}
+
+// =========================================================================
+// Audio & Instant Video Background Player + Native Android Bridge
+// =========================================================================
+
+let lastNativeSyncMs = 0;
+
+function serializePlayerSnapshot() {
+  const tr = state.player.currentTrack;
+  if (!tr) return null;
+  const a = els.audioPlayer;
+  const durSec = (a && Number.isFinite(a.duration) && a.duration > 0)
+    ? a.duration
+    : ((tr.duration_ms || 0) / 1000);
+  const curSec = (a && Number.isFinite(a.currentTime)) ? a.currentTime : 0;
+  const cov = coverSrc(tr) || '';
+  return {
+    title: tr.title || 'AmorikFM',
+    artist: tr.artist || 'AmorikFM',
+    cover_url: cov,
+    base_url: location.origin,
+    is_playing: !!(a && !a.paused),
+    position_ms: Math.round(curSec * 1000),
+    duration_ms: Math.round(durSec * 1000),
+    full_state: {
+      track: tr,
+      queue: state.player.queue.slice(0, 200),
+      order: state.player.order.slice(0, 200),
+      cursor: state.player.cursor,
+      playing: !!(a && !a.paused),
+      shuffle: !!state.player.shuffle,
+      repeat: state.player.repeat || 'off',
+      position_ms: Math.round(curSec * 1000),
+      duration_ms: Math.round(durSec * 1000),
+      updated_at: Date.now(),
+    },
+  };
+}
+
+function pushNativeAndStoreState(force = false) {
+  const now = Date.now();
+  if (!force && now - lastNativeSyncMs < 2000) return;
+  lastNativeSyncMs = now;
+  const payload = serializePlayerSnapshot();
+  if (!payload) return;
+  try {
+    localStorage.setItem('amorik_player_state', JSON.stringify(payload.full_state));
+  } catch {}
+  try {
+    if (window.AmorikNative && typeof window.AmorikNative.updatePlaybackState === 'function') {
+      window.AmorikNative.updatePlaybackState(JSON.stringify(payload));
+    }
+  } catch {}
+}
+
+function restorePlayerSnapshot() {
+  if (state.player.currentTrack) return false;
+  let saved = null;
+  try {
+    if (window.AmorikNative && typeof window.AmorikNative.getPlaybackState === 'function') {
+      const raw = window.AmorikNative.getPlaybackState();
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        saved = parsed && parsed.full_state ? parsed.full_state : parsed;
+      }
+    }
+  } catch {}
+  if (!saved) {
+    try {
+      const raw = localStorage.getItem('amorik_player_state');
+      if (raw) saved = JSON.parse(raw);
+    } catch {}
+  }
+  if (!saved || !saved.track) return false;
+
+  const tr = saved.track;
+  state.player.queue = Array.isArray(saved.queue) && saved.queue.length ? saved.queue : [tr];
+  state.player.order = Array.isArray(saved.order) && saved.order.length ? saved.order : [0];
+  state.player.cursor = Number.isFinite(saved.cursor) ? saved.cursor : 0;
+  state.player.shuffle = !!saved.shuffle;
+  state.player.repeat = saved.repeat || 'off';
+  state.player.currentTrack = tr;
+  state.player.playing = false;
+
+  els.shuffleBtn.classList.toggle('active', state.player.shuffle);
+  if (els.mShuffleBtn) els.mShuffleBtn.classList.toggle('active', state.player.shuffle);
+  if (els.repeatOneBadge) els.repeatOneBadge.classList.toggle('hidden', state.player.repeat !== 'one');
+  els.repeatBtn.classList.toggle('active', state.player.repeat !== 'off');
+  if (els.mRepeatBtn) els.mRepeatBtn.classList.toggle('active', state.player.repeat !== 'off');
+
+  const resumeSec = Math.max(0, Number(saved.position_ms || 0) / 1000);
+  const durSec = Math.max(resumeSec, Number(saved.duration_ms || tr.duration_ms || 0) / 1000);
+  const srcUrl = tr.stream_url || (tr.id ? `/api/tracks/${tr.id}/stream` : '');
+  if (srcUrl) {
+    els.audioPlayer.src = srcUrl;
+    if (resumeSec > 0.5) {
+      const applyResumeTime = () => {
+        try {
+          if (Number.isFinite(els.audioPlayer.duration) && resumeSec < els.audioPlayer.duration) {
+            els.audioPlayer.currentTime = resumeSec;
+          }
+        } catch {}
+      };
+      els.audioPlayer.addEventListener('loadedmetadata', applyResumeTime, { once: true });
+    }
+  }
+
+  setSeekUi(resumeSec, durSec);
+  updateNowPlayingUI();
+  updatePlayButtons();
+  renderQueueDrawer();
+  updateMediaSession(tr);
+  setupTrackVideoBackground(tr);
+  return true;
+}
+
+window.__amorikNativeCmd = (cmd, arg) => {
+  if (cmd === 'play') {
+    if (!state.player.currentTrack) {
+      restorePlayerSnapshot();
+    }
+    if (state.player.currentTrack && els.audioPlayer.paused) {
+      els.audioPlayer.play().catch(() => {});
+    }
+  } else if (cmd === 'pause') {
+    if (!els.audioPlayer.paused) {
+      els.audioPlayer.pause();
+    }
+  } else if (cmd === 'next') {
+    playNext(true);
+  } else if (cmd === 'prev') {
+    playPrev();
+  } else if (cmd === 'seek') {
+    const targetSec = Math.max(0, Number(arg || 0) / 1000);
+    const dur = Number.isFinite(els.audioPlayer.duration) && els.audioPlayer.duration > 0
+      ? els.audioPlayer.duration
+      : ((state.player.currentTrack && state.player.currentTrack.duration_ms) || 0) / 1000;
+    if (Number.isFinite(targetSec)) {
+      try { els.audioPlayer.currentTime = targetSec; } catch {}
+    }
+    setSeekUi(targetSec, dur);
+    pushNativeAndStoreState(true);
+  }
+};
+
+window.__amorikOnResume = () => {
+  if (!state.player.currentTrack) {
+    restorePlayerSnapshot();
+  }
+  const tr = state.player.currentTrack;
+  state.player.playing = !!(els.audioPlayer && !els.audioPlayer.paused);
+  updateNowPlayingUI();
+  updatePlayButtons();
+  renderQueueDrawer();
+  if (tr) {
+    const dur = Number.isFinite(els.audioPlayer.duration) && els.audioPlayer.duration > 0
+      ? els.audioPlayer.duration
+      : (tr.duration_ms || 0) / 1000;
+    setSeekUi(els.audioPlayer.currentTime || 0, dur);
+    if (!document.hidden && !state.prefs.perfMode && state.prefs.videoBgMode !== 'off') {
+      if (!state.player.hasVideoBg && trackVideoKey(tr) !== state.player.videoTrackId) {
+        setupTrackVideoBackground(tr);
+      } else {
+        syncVideoPlayback();
+      }
+    }
+    pushNativeAndStoreState(true);
+  }
+};
+
+function setSeekUi(cur, dur) {
+  const ratio = dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
+  const sliderVal = String(Math.round(ratio * 1000));
+  const pctStr = `${(ratio * 100).toFixed(2)}%`;
+
+  els.seekSlider.value = sliderVal;
+  els.seekSlider.style.setProperty('--progress', pctStr);
+  els.currentTimeLabel.textContent = fmtTime(cur);
+  els.durationLabel.textContent = fmtTime(dur);
+
+  els.mobileSeekSlider.value = sliderVal;
+  els.mobileSeekSlider.style.setProperty('--progress', pctStr);
+  els.mobileCurTime.textContent = fmtTime(cur);
+  els.mobileDurTime.textContent = fmtTime(dur);
+}
+
+function setVolumeUi(vol, isMuted) {
+  const pct = isMuted ? 0 : Math.round(Math.max(0, Math.min(1, vol)) * 100);
+  els.volumeSlider.value = String(pct);
+  els.volumeSlider.style.setProperty('--progress', `${pct}%`);
+  updateVolumeIcon();
+}
+
+function initAudioListeners() {
+  const a = els.audioPlayer;
+  const initVol = loadStoredVolume();
+  state.player.volume = initVol;
+  state.player.lastVolume = initVol > 0.02 ? initVol : 0.85;
+  state.player.muted = initVol === 0;
+  a.volume = initVol;
+  a.muted = state.player.muted;
+  setVolumeUi(initVol, state.player.muted);
+
+  a.addEventListener('play', () => {
+    state.player.playing = true;
+    updatePlayButtons();
+    syncVideoPlayback();
+    pushNativeAndStoreState(true);
+  });
+
+  a.addEventListener('pause', () => {
+    state.player.playing = false;
+    updatePlayButtons();
+    if (els.bgVideo && !els.bgVideo.paused) els.bgVideo.pause();
+    pushNativeAndStoreState(true);
+  });
+
+  a.addEventListener('waiting', () => setLoadingSpinner(true));
+  a.addEventListener('playing', () => {
+    setLoadingSpinner(false);
+    pushNativeAndStoreState(true);
+  });
+  a.addEventListener('canplay', () => setLoadingSpinner(false));
+
+  a.addEventListener('loadedmetadata', () => {
+    if (!state.player.seeking) {
+      const dur = Number.isFinite(a.duration) && a.duration > 0
+        ? a.duration
+        : ((state.player.currentTrack && state.player.currentTrack.duration_ms) || 0) / 1000;
+      setSeekUi(a.currentTime || 0, dur);
+    }
+    pushNativeAndStoreState(true);
+  });
+
+  a.addEventListener('seeked', () => {
+    pushNativeAndStoreState(true);
+  });
+
+  a.addEventListener('timeupdate', () => {
+    if (state.player.seeking) return;
+    const dur = Number.isFinite(a.duration) && a.duration > 0
+      ? a.duration
+      : ((state.player.currentTrack && state.player.currentTrack.duration_ms) || 0) / 1000;
+    const cur = a.currentTime || 0;
+    setSeekUi(cur, dur);
+    pushNativeAndStoreState(false);
+
+    // Keep background video synced with audio timestamp cleanly when visible
+    if (!document.hidden && state.player.hasVideoBg && els.bgVideo && els.bgVideo.readyState >= 2) {
+      const vDur = els.bgVideo.duration;
+      if (Number.isFinite(vDur) && vDur > 2) {
+        const target = cur % vDur;
+        if (Math.abs(els.bgVideo.currentTime - target) > 1.5) {
+          els.bgVideo.currentTime = target;
+        }
+      }
+    }
+  });
+
+  a.addEventListener('ended', () => {
+    if (state.player.repeat === 'one') {
+      a.currentTime = 0;
+      a.play().catch(() => {});
+      return;
+    }
+    playNext(false);
+  });
+
+  a.addEventListener('error', () => {
+    const tr = state.player.currentTrack;
+    const baseSrc = (tr && tr._baseStreamUrl) || (tr && (tr.stream_url || (tr.id ? `/api/tracks/${tr.id}/stream` : ''))) || '';
+    if (tr && baseSrc && (tr._retryCount || 0) < 2) {
+      tr._retryCount = (tr._retryCount || 0) + 1;
+      setLoadingSpinner(true);
+      const retrySeq = state.player.cursor;
+      setTimeout(() => {
+        if (state.player.currentTrack !== tr || state.player.cursor !== retrySeq) return;
+        const sep = baseSrc.includes('?') ? '&' : '?';
+        a.src = `${baseSrc}${sep}_r=${Date.now()}`;
+        a.play().catch(() => {
+          if ((tr._retryCount || 0) >= 2) {
+            setLoadingSpinner(false);
+            toast('Не удалось воспроизвести трек — попробуйте сменить источник', 'err');
+          }
+        });
+      }, 400);
+      return;
+    }
+    setLoadingSpinner(false);
+    toast('Не удалось воспроизвести трек — попробуйте сменить источник', 'err');
+  });
+
+  if (els.bgVideo) {
+    els.bgVideo.addEventListener('canplay', () => {
+      const curKey = trackVideoKey(state.player.currentTrack);
+      if (state.player.videoTrackId && curKey && curKey === state.player.videoTrackId) {
+        state.player.hasVideoBg = true;
+        applyVisualPrefs();
+        syncVideoPlayback();
+      }
+    });
+    els.bgVideo.addEventListener('error', () => {
+      clearBgVideo();
+    });
+  }
+}
+
+function trackVideoKey(track) {
+  if (!track) return null;
+  if (track.id) return `id:${track.id}`;
+  if (track.source_url) return `ext:${track.source_url}`;
+  return null;
+}
+
+function setLoadingSpinner(on) {
+  if (els.playerSpinner) els.playerSpinner.classList.toggle('hidden', !on);
+}
+
+function updatePlayButtons() {
+  const playing = state.player.playing;
+  const cur = state.player.currentTrack;
+  els.playIcon.classList.toggle('hidden', playing);
+  els.pauseIcon.classList.toggle('hidden', !playing);
+  if (els.mPlayBtn) {
+    els.mPlayBtn.innerHTML = playing
+      ? '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
+      : '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>';
+  }
+  document.querySelectorAll('.track-row').forEach((row) => {
+    const id = Number(row.dataset.trackId);
+    const isThis = cur && cur.id === id;
+    row.classList.toggle('playing', isThis);
+    const eq = row.querySelector('.eq-bars');
+    if (eq) eq.classList.toggle('paused', !playing);
+  });
+  document.querySelectorAll('[data-ext-play]').forEach((btn) => {
+    const u = btn.dataset.extPlay;
+    const isThis = playing && cur && cur.source_url && cur.source_url === u;
+    btn.innerHTML = isThis
+      ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>'
+      : '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>';
+  });
+}
+
+function clearBgVideo() {
+  state.player.hasVideoBg = false;
+  state.player.videoTrackId = null;
+  if (els.bgVideo) {
+    els.bgVideo.pause();
+    els.bgVideo.removeAttribute('src');
+    els.bgVideo.load();
+  }
+  applyVisualPrefs();
+}
+
+function syncVideoPlayback() {
+  if (!state.player.hasVideoBg || !els.bgVideo) return;
+  if (document.hidden || state.prefs.perfMode || state.prefs.videoBgMode === 'off') {
+    els.bgVideo.pause();
+    return;
+  }
+  if (state.player.playing) {
+    els.bgVideo.play().catch(() => {});
+  } else {
+    els.bgVideo.pause();
+  }
+}
+
+async function setupTrackVideoBackground(track, force = false) {
+  clearBgVideo();
+  if (!track || state.prefs.perfMode || state.prefs.videoBgMode === 'off') {
+    updateVideoQuickButton();
+    return;
+  }
+  if (track.source_type !== 'youtube' && !track.video_file) {
+    updateVideoQuickButton();
+    return;
+  }
+
+  const key = trackVideoKey(track);
+  const reqSeq = ++state.player.videoReqSeq;
+  try {
+    const infoUrl = track.isExternal
+      ? `/api/media/video-info-external?url=${encodeURIComponent(track.source_url || '')}&force=${force ? 'true' : 'false'}`
+      : `/api/tracks/${track.id}/video-info?force=${force ? 'true' : 'false'}`;
+    const info = await api(infoUrl);
+    if (reqSeq !== state.player.videoReqSeq) return;
+    if (!state.player.currentTrack || trackVideoKey(state.player.currentTrack) !== key) return;
+
+    const allow = state.prefs.videoBgMode === 'always' ? info.has_video : info.is_full_video;
+    if (!allow || !info.video_url) {
+      updateVideoQuickButton();
+      return;
+    }
+
+    state.player.videoTrackId = key;
+    els.bgVideo.src = info.video_url;
+    els.bgVideo.load();
+    updateVideoQuickButton();
+  } catch {
+    updateVideoQuickButton();
+  }
+}
+
+function buildOrder(len, startIdx) {
+  const order = Array.from({ length: len }, (_, i) => i);
+  if (state.player.shuffle && len > 1) {
+    const rest = order.filter((i) => i !== startIdx);
+    for (let i = rest.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [rest[i], rest[j]] = [rest[j], rest[i]];
+    }
+    return [startIdx, ...rest];
+  }
+  return order;
+}
+
+function setQueueAndPlay(tracks, startIdx = 0) {
+  if (!tracks || !tracks.length) return;
+  state.player.queue = tracks.slice();
+  const safeIdx = Math.max(0, Math.min(tracks.length - 1, startIdx));
+  state.player.order = buildOrder(tracks.length, safeIdx);
+  state.player.cursor = state.player.shuffle ? 0 : safeIdx;
+  playCurrentCursor();
+  renderQueueDrawer();
+}
+
+function playCurrentCursor() {
+  const qIdx = state.player.order[state.player.cursor];
+  const tr = state.player.queue[qIdx];
+  if (!tr) return;
+
+  state.player.currentTrack = tr;
+  tr._retryCount = 0;
+  tr._baseStreamUrl = tr.stream_url || `/api/tracks/${tr.id}/stream`;
+  setLoadingSpinner(true);
+  setSeekUi(0, (tr.duration_ms || 0) / 1000);
+  updateNowPlayingUI();
+  updatePlayButtons();
+  renderQueueDrawer();
+  updateMediaSession(tr);
+  pushNativeAndStoreState(true);
+
+  els.audioPlayer.src = tr._baseStreamUrl;
+  els.audioPlayer.play().catch((err) => {
+    setLoadingSpinner(false);
+    if (err && err.name !== 'AbortError') {
+      toast('Нажмите воспроизведение для запуска звука', 'ok');
+    }
+  });
+
+  if (tr.id) {
+    api(`/api/tracks/${tr.id}/play`, { method: 'POST' }).catch(() => {});
+  }
+  setupTrackVideoBackground(tr);
+}
+
+function playTrackFromList(trackId, list) {
+  const sourceList = list || state.tracksList || [];
+  const idx = sourceList.findIndex((t) => t.id === trackId);
+  if (idx >= 0) {
+    setQueueAndPlay(sourceList, idx);
+  }
+}
+
+function playNext(manual = true) {
+  if (!state.player.order.length) return;
+  if (state.player.cursor + 1 < state.player.order.length) {
+    state.player.cursor += 1;
+    playCurrentCursor();
+  } else if (state.player.repeat === 'all' || manual) {
+    state.player.cursor = 0;
+    playCurrentCursor();
+  } else {
+    state.player.playing = false;
+    updatePlayButtons();
+  }
+}
+
+function playPrev() {
+  if (els.audioPlayer.currentTime > 3) {
+    els.audioPlayer.currentTime = 0;
+    return;
+  }
+  if (!state.player.order.length) return;
+  if (state.player.cursor > 0) {
+    state.player.cursor -= 1;
+    playCurrentCursor();
+  } else if (state.player.repeat === 'all') {
+    state.player.cursor = state.player.order.length - 1;
+    playCurrentCursor();
+  } else {
+    els.audioPlayer.currentTime = 0;
+  }
+}
+
+function togglePlayPause() {
+  if (!state.player.currentTrack) {
+    if (state.tracksList.length) {
+      setQueueAndPlay(state.tracksList, 0);
+    }
+    return;
+  }
+  if (els.audioPlayer.paused) {
+    els.audioPlayer.play().catch(() => {});
+  } else {
+    els.audioPlayer.pause();
+  }
+}
+
+function toggleShuffle() {
+  state.player.shuffle = !state.player.shuffle;
+  els.shuffleBtn.classList.toggle('active', state.player.shuffle);
+  if (els.mShuffleBtn) els.mShuffleBtn.classList.toggle('active', state.player.shuffle);
+  if (state.player.queue.length) {
+    const curQIdx = state.player.order[state.player.cursor] ?? 0;
+    state.player.order = buildOrder(state.player.queue.length, curQIdx);
+    state.player.cursor = state.player.shuffle ? 0 : curQIdx;
+    renderQueueDrawer();
+  }
+}
+
+function toggleRepeat() {
+  const modes = ['off', 'all', 'one'];
+  const next = modes[(modes.indexOf(state.player.repeat) + 1) % modes.length];
+  state.player.repeat = next;
+  els.repeatBtn.classList.toggle('active', next !== 'off');
+  els.repeatOneBadge.classList.toggle('hidden', next !== 'one');
+  if (els.mRepeatBtn) els.mRepeatBtn.classList.toggle('active', next !== 'off');
+}
+
+function updateVolumeIcon() {
+  const muted = state.player.muted || els.audioPlayer.volume === 0;
+  els.volIconHigh.classList.toggle('hidden', muted);
+  els.volIconMute.classList.toggle('hidden', !muted);
+}
+
+function updateNowPlayingUI() {
+  const tr = state.player.currentTrack;
+  if (!tr) {
+    els.playerTitle.textContent = 'Выберите трек';
+    els.playerArtist.textContent = 'AmorikFM';
+    els.playerCover.classList.add('hidden');
+    els.playerCoverFallback.classList.remove('hidden');
+    els.playerSourceTag.classList.add('hidden');
+    els.playerLikeBtn.classList.add('hidden');
+    els.playerLikeBtn.classList.remove('liked');
+    updateVideoQuickButton();
+    return;
+  }
+
+  els.playerTitle.textContent = tr.title;
+  els.playerArtist.textContent = tr.artist;
+  els.playerSourceTag.textContent = sourceLabel(tr.source_type);
+  els.playerSourceTag.classList.remove('hidden');
+  els.playerLikeBtn.classList.remove('hidden');
+  els.playerLikeBtn.classList.toggle('liked', !!tr.is_liked);
+  if (els.mobileSheetLikeBtn) els.mobileSheetLikeBtn.classList.toggle('liked', !!tr.is_liked);
+
+  const cov = coverSrc(tr);
+  if (cov) {
+    els.playerCover.src = cov;
+    els.playerCover.classList.remove('hidden');
+    els.playerCoverFallback.classList.add('hidden');
+    if (els.mobileSheetCover) els.mobileSheetCover.src = cov;
+  } else {
+    els.playerCover.classList.add('hidden');
+    els.playerCoverFallback.classList.remove('hidden');
+    if (els.mobileSheetCover) els.mobileSheetCover.removeAttribute('src');
+  }
+  if (els.mobileSheetTitle) els.mobileSheetTitle.textContent = tr.title;
+  if (els.mobileSheetArtist) els.mobileSheetArtist.textContent = tr.artist;
+  updateVideoQuickButton();
+}
+
+function updateMediaSession(track) {
+  if (window.AmorikNative || !('mediaSession' in navigator) || !track) return;
+  const cov = coverSrc(track);
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title,
+      artist: track.artist,
+      album: 'AmorikFM',
+      artwork: cov ? [{ src: new URL(cov, location.origin).href }] : [],
+    });
+    navigator.mediaSession.setActionHandler('play', () => els.audioPlayer.play());
+    navigator.mediaSession.setActionHandler('pause', () => els.audioPlayer.pause());
+    navigator.mediaSession.setActionHandler('previoustrack', () => playPrev());
+    navigator.mediaSession.setActionHandler('nexttrack', () => playNext(true));
+  } catch {}
+}
+
+function addToQueue(track, playNextFlag = false) {
+  if (!track) return;
+  if (!state.player.currentTrack) {
+    setQueueAndPlay([track], 0);
+    return;
+  }
+  state.player.queue.push(track);
+  const newIdx = state.player.queue.length - 1;
+  if (playNextFlag) {
+    state.player.order.splice(state.player.cursor + 1, 0, newIdx);
+    toast(`Следующий трек: ${track.title}`, 'ok');
+  } else {
+    state.player.order.push(newIdx);
+    toast(`Добавлено в очередь: ${track.title}`, 'ok');
+  }
+  renderQueueDrawer();
+}
+
+function renderQueueDrawer() {
+  const cur = state.player.currentTrack;
+  if (cur) {
+    const cov = coverSrc(cur);
+    els.queueNowPlaying.innerHTML = `
+      ${cov ? `<img src="${esc(cov)}" alt="" />` : '<div style="width:48px;height:48px;border-radius:6px;background:var(--bg-active)"></div>'}
+      <div class="queue-item-text">
+        <div class="queue-item-title">${esc(cur.title)}</div>
+        <div class="queue-item-artist">${esc(cur.artist)}</div>
+      </div>
+    `;
+  } else {
+    els.queueNowPlaying.innerHTML = '<div class="queue-item-artist">Сейчас ничего не играет</div>';
+  }
+
+  const upcoming = state.player.order.slice(state.player.cursor + 1);
+  if (!upcoming.length) {
+    els.queueList.innerHTML = '<div style="color:var(--text-secondary);font-size:13px;padding:12px 4px">Очередь пуста</div>';
+    return;
+  }
+  els.queueList.innerHTML = upcoming
+    .map((qIdx, offset) => {
+      const t = state.player.queue[qIdx];
+      if (!t) return '';
+      const cov = coverSrc(t);
+      return `
+        <div class="queue-item" data-qpos="${state.player.cursor + 1 + offset}">
+          ${cov ? `<img src="${esc(cov)}" alt="" />` : '<div style="width:38px;height:38px;border-radius:5px;background:var(--bg-active)"></div>'}
+          <div class="queue-item-text">
+            <div class="queue-item-title">${esc(t.title)}</div>
+            <div class="queue-item-artist">${esc(t.artist)}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  els.queueList.querySelectorAll('.queue-item').forEach((item) => {
+    item.onclick = () => {
+      state.player.cursor = Number(item.dataset.qpos);
+      playCurrentCursor();
+    };
+  });
+}
+
+function extEntryToPlayerTrack(item) {
+  return {
+    id: null,
+    isExternal: true,
+    rawEntry: item,
+    title: item.title || 'Трек',
+    artist: item.artist || 'Исполнитель',
+    duration_ms: item.duration_ms || 0,
+    source_type: item.platform || 'youtube',
+    source_url: item.source_url || '',
+    source_id: item.source_id || '',
+    source_title: item.source_title || item.title || '',
+    cover_url: extThumbSrc(item.thumbnail),
+    cover_remote_url: item.thumbnail || null,
+    stream_url: `/api/media/stream-external?url=${encodeURIComponent(item.source_url || '')}`,
+    is_liked: false,
+    is_cached: false,
+  };
+}
+
+function playExternalItem(items, idx) {
+  const clicked = items[idx];
+  if (!clicked || !clicked.source_url) {
+    toast('Ссылка трека недоступна', 'err');
+    return;
+  }
+  const cur = state.player.currentTrack;
+  if (cur && cur.isExternal && cur.source_url === clicked.source_url) {
+    togglePlayPause();
+    return;
+  }
+  const playable = items.filter((x) => !!x.source_url);
+  const startIdx = Math.max(0, playable.findIndex((x) => x.source_url === clicked.source_url));
+  const tracks = playable.map(extEntryToPlayerTrack);
+  setQueueAndPlay(tracks, startIdx);
+}
+
+// =========================================================================
+// Playlists & Views
+// =========================================================================
+
+async function loadPlaylists() {
+  const list = await api('/api/playlists');
+  state.playlists = Array.isArray(list) ? list : [];
+  if (!state.activePlaylistId && state.playlists.length) {
+    const pinned = state.playlists.find((p) => p.is_pinned) || state.playlists[0];
+    state.activePlaylistId = pinned.id;
+  }
+  renderSidebarPlaylists();
+}
+
+function renderSidebarPlaylists() {
+  els.playlistSidebarList.innerHTML = state.playlists
+    .map((pl) => {
+      const active = state.activeView === 'playlist' && state.activePlaylistId === pl.id;
+      const cov = pl.cover_url || '';
+      return `
+        <button class="sidebar-playlist-item ${active ? 'active' : ''}" data-pl-id="${pl.id}">
+          ${cov
+            ? `<img class="sidebar-pl-cover" src="${esc(cov)}" alt="" />`
+            : `<div class="sidebar-pl-cover"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>`
+          }
+          <div class="sidebar-pl-meta">
+            <div class="sidebar-pl-name">${esc(pl.name)}</div>
+            <div class="sidebar-pl-sub">${pluralTracks(pl.track_count)} · ${esc(pl.author)}</div>
+          </div>
+        </button>
+      `;
+    })
+    .join('');
+
+  els.playlistSidebarList.querySelectorAll('.sidebar-playlist-item').forEach((btn) => {
+    const id = Number(btn.dataset.plId);
+    btn.onclick = () => switchView('playlist', id);
+    btn.oncontextmenu = (e) => {
+      e.preventDefault();
+      const pl = state.playlists.find((p) => p.id === id);
+      if (pl) openPlaylistContextMenu(pl, e.clientX, e.clientY);
+    };
+  });
+}
+
+function updateNavActive() {
+  els.navHomeBtn.classList.toggle('active', state.activeView === 'playlist');
+  els.navFeedBtn.classList.toggle('active', state.activeView === 'feed');
+  els.navDiscoverBtn.classList.toggle('active', state.activeView === 'discover');
+  els.navLikedBtn.classList.toggle('active', state.activeView === 'liked');
+  els.navAllBtn.classList.toggle('active', state.activeView === 'all');
+
+  document.querySelectorAll('.mobile-nav-btn[data-mnav]').forEach((btn) => {
+    const target = btn.dataset.mnav;
+    const isActive = target === state.activeView || (target === 'playlist' && state.activeView === 'all');
+    btn.classList.toggle('active', isActive);
+  });
+  const qsWrap = document.querySelector('.quick-search-wrap');
+  if (qsWrap) {
+    qsWrap.classList.toggle('hidden', state.activeView !== 'playlist');
+  }
+  renderSidebarPlaylists();
+}
+
+async function switchView(view, playlistId = null) {
+  state.activeView = view;
+  if (playlistId !== null) state.activePlaylistId = playlistId;
+  if (view !== 'playlist' && state.filterQuery) {
+    state.filterQuery = '';
+    if (els.globalFilterInput) els.globalFilterInput.value = '';
+    if (els.clearGlobalSearchBtn) els.clearGlobalSearchBtn.classList.add('hidden');
+  }
+  updateNavActive();
+  await reloadCurrentView();
+}
+
+async function reloadCurrentView() {
+  const v = state.activeView;
+  if (v === 'playlist') {
+    await renderPlaylistView();
+  } else if (v === 'playlists') {
+    await renderPlaylistsCatalogView();
+  } else if (v === 'liked') {
+    await renderCollectionView(true);
+  } else if (v === 'all') {
+    await renderCollectionView(false);
+  } else if (v === 'feed') {
+    await renderFeedView();
+  } else if (v === 'discover') {
+    renderDiscoverView();
+  }
+}
+
+async function renderPlaylistsCatalogView() {
+  await loadPlaylists().catch(() => {});
+  const q = state.filterQuery.trim().toLowerCase();
+  const list = q
+    ? state.playlists.filter((p) => `${p.name} ${p.author}`.toLowerCase().includes(q))
+    : state.playlists;
+
+  if (!list.length) {
+    els.viewContent.innerHTML = `
+      <div class="pl-catalog-wrap">
+        <div class="pl-catalog-header">
+          <h1>Плейлисты</h1>
+          <button class="pill-cta" id="catCreatePlBtn">Создать</button>
+        </div>
+        <div class="empty-state">
+          <h3>${q ? 'Ничего не найдено' : 'Плейлистов пока нет'}</h3>
+          <p>${q ? 'Попробуйте другой запрос.' : 'Создайте первый плейлист, найдите треки в поиске или загрузите профиль JSON.'}</p>
+          ${!q ? `
+            <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px">
+              <button class="pill-secondary" id="catDiscoverBtn">Найти музыку</button>
+              <button class="pill-secondary" id="catTransferBtn">Перенос JSON</button>
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    `;
+    $('catCreatePlBtn').onclick = openCreatePlaylistModal;
+    if ($('catDiscoverBtn')) $('catDiscoverBtn').onclick = () => switchView('discover');
+    if ($('catTransferBtn')) $('catTransferBtn').onclick = openTransferModal;
+    return;
+  }
+
+  els.viewContent.innerHTML = `
+    <div class="pl-catalog-wrap">
+      <div class="pl-catalog-header">
+        <div>
+          <h1>Мои плейлисты</h1>
+          <p class="pl-catalog-sub">${list.length} · выберите плейлист</p>
+        </div>
+        <button class="pill-cta" id="catCreatePlBtn">Создать</button>
+      </div>
+      <div class="pl-catalog-grid">
+        ${list.map((pl) => {
+          const active = pl.id === state.activePlaylistId;
+          const cov = pl.cover_url || '';
+          return `
+            <div class="pl-catalog-card ${active ? 'active' : ''}" data-cat-pl="${pl.id}">
+              <div class="pl-catalog-cover">
+                ${cov
+                  ? `<img src="${esc(cov)}" loading="lazy" alt="" />`
+                  : `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`
+                }
+              </div>
+              <div class="pl-catalog-meta">
+                <div class="pl-catalog-title">${esc(pl.name)}</div>
+                <div class="pl-catalog-info">${pluralTracks(pl.track_count)} · Офлайн ${pl.cached_count}/${pl.track_count}</div>
+              </div>
+              <button class="icon-btn pl-catalog-more" data-cat-more="${pl.id}" title="Действия">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
+              </button>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  `;
+
+  $('catCreatePlBtn').onclick = openCreatePlaylistModal;
+  els.viewContent.querySelectorAll('[data-cat-pl]').forEach((card) => {
+    const id = Number(card.dataset.catPl);
+    card.onclick = () => switchView('playlist', id);
+  });
+  els.viewContent.querySelectorAll('[data-cat-more]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const id = Number(btn.dataset.catMore);
+      const pl = state.playlists.find((p) => p.id === id);
+      if (pl) {
+        const rect = btn.getBoundingClientRect();
+        openPlaylistContextMenu(pl, rect.left - 140, rect.bottom + 6);
+      }
+    };
+  });
+}
+
+async function renderPlaylistView() {
+  if (!state.activePlaylistId) {
+    if (!state.playlists.length) {
+      els.viewContent.innerHTML = `
+        <div class="empty-state" style="max-width:560px;margin:40px auto">
+          <h3>Добро пожаловать в AmorikFM</h3>
+          <p style="margin-bottom:20px;line-height:1.55">
+            Медиатека пока пуста. Создайте плейлист, найдите треки на YouTube и SoundCloud, вставьте ссылку Spotify или загрузите файл переноса с другого устройства.
+          </p>
+          <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+            <button class="pill-cta" id="emptyCreatePlBtn">Создать плейлист</button>
+            <button class="pill-secondary" id="emptyDiscoverBtn">Найти музыку</button>
+            <button class="pill-secondary" id="emptyImportProfileBtn">Загрузить профиль JSON</button>
+          </div>
+        </div>
+      `;
+      $('emptyCreatePlBtn').onclick = openCreatePlaylistModal;
+      $('emptyDiscoverBtn').onclick = () => switchView('discover');
+      $('emptyImportProfileBtn').onclick = openTransferModal;
+      return;
+    }
+    state.activePlaylistId = state.playlists[0].id;
+  }
+
+  const pl = await api(`/api/playlists/${state.activePlaylistId}`);
+  state.activePlaylist = pl;
+  const allTracks = pl.tracks || [];
+  const q = state.filterQuery.trim().toLowerCase();
+  const filtered = q
+    ? allTracks.filter((t) =>
+        `${t.title} ${t.artist}`.toLowerCase().includes(q)
+      )
+    : allTracks;
+  state.tracksList = filtered;
+
+  const cov = pl.cover_url || '';
+  const allCached = pl.track_count > 0 && pl.cached_count >= pl.track_count;
+
+  els.viewContent.innerHTML = `
+    <section class="hero-header">
+      <div class="hero-cover-wrap" id="heroCoverTap">
+        ${cov
+          ? `<img src="${esc(cov)}" alt="" />`
+          : `<div class="liked-hero-cover"><svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>`
+        }
+        <div class="hero-cover-overlay">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>Сменить обложку</span>
+        </div>
+      </div>
+      <div class="hero-info">
+        <div class="hero-type">Плейлист</div>
+        <h1 class="hero-title">${esc(pl.name)}</h1>
+        ${pl.description ? `<p style="color:var(--text-secondary);font-size:14px;margin-bottom:10px">${esc(pl.description)}</p>` : ''}
+        <div class="hero-meta">
+          <strong>${esc(pl.author)}</strong>
+          <span class="hero-dot">·</span>
+          <span>${pluralTracks(pl.track_count)}</span>
+          <span class="hero-dot">·</span>
+          <span>${fmtTotalDuration(pl.total_duration_ms)}</span>
+          <span class="hero-dot">·</span>
+          <span>Офлайн: ${pl.cached_count} из ${pl.track_count}</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="action-bar">
+      <div class="action-bar-left">
+        <button class="big-play-btn" id="plPlayBtn" title="Слушать плейлист">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+        </button>
+        <button class="pill-secondary" id="plShuffleBtn">Перемешать</button>
+        <button class="pill-secondary" id="plAddTrackBtn">Добавить трек</button>
+        <button class="pill-secondary ${allCached ? 'active-accent' : ''}" id="plDownloadAllBtn">
+          ${allCached ? 'Плейлист скачан' : 'Скачать плейлист'}
+        </button>
+      </div>
+      <div class="action-bar-right">
+        <button class="pill-secondary" id="plEditBtn">Изменить</button>
+        <button class="pill-secondary pill-danger" id="plDeleteBtn">Удалить</button>
+      </div>
+    </section>
+
+    ${renderBatchBannerHtml()}
+
+    <section class="track-table-wrap">
+      ${filtered.length ? renderTrackTableHtml(filtered, !q) : '<div class="empty-state"><h3>Нет треков</h3><p>Добавьте треки из поиска, ленты или по ссылке.</p></div>'}
+    </section>
+  `;
+
+  $('heroCoverTap').onclick = () => {
+    state.coverTargetPlaylistId = pl.id;
+    els.playlistCoverInput.click();
+  };
+  $('plPlayBtn').onclick = () => setQueueAndPlay(filtered.length ? filtered : allTracks, 0);
+  $('plShuffleBtn').onclick = () => {
+    state.player.shuffle = true;
+    els.shuffleBtn.classList.add('active');
+    setQueueAndPlay(filtered.length ? filtered : allTracks, Math.floor(Math.random() * Math.max(1, (filtered.length || allTracks.length))));
+  };
+  $('plAddTrackBtn').onclick = () => switchView('discover');
+  $('plDownloadAllBtn').onclick = () => startPlaylistDownload(pl.id);
+  $('plEditBtn').onclick = () => openEditPlaylistModal(pl);
+  const delBtn = $('plDeleteBtn');
+  if (delBtn) {
+    delBtn.onclick = () => openConfirmDeletePlaylistModal(pl);
+  }
+
+  bindTrackTableEvents(filtered, !q, pl.id);
+}
+
+async function renderCollectionView(likedOnly) {
+  const tracks = await api(`/api/tracks?liked=${likedOnly ? 'true' : 'false'}&q=${encodeURIComponent(state.filterQuery)}`);
+  state.tracksList = Array.isArray(tracks) ? tracks : [];
+  const totalMs = state.tracksList.reduce((acc, t) => acc + (t.duration_ms || 0), 0);
+
+  els.viewContent.innerHTML = `
+    <section class="hero-header">
+      <div class="hero-cover-wrap">
+        <div class="liked-hero-cover">
+          ${likedOnly
+            ? '<svg width="72" height="72" viewBox="0 0 24 24" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>'
+            : '<svg width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>'
+          }
+        </div>
+      </div>
+      <div class="hero-info">
+        <div class="hero-type">Коллекция</div>
+        <h1 class="hero-title">${likedOnly ? 'Любимые треки' : 'Все треки'}</h1>
+        <div class="hero-meta">
+          <span>${pluralTracks(state.tracksList.length)}</span>
+          <span class="hero-dot">·</span>
+          <span>${fmtTotalDuration(totalMs)}</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="action-bar">
+      <div class="action-bar-left">
+        <button class="big-play-btn" id="colPlayBtn" title="Воспроизвести">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+        </button>
+        <button class="pill-secondary" id="colShuffleBtn">Перемешать</button>
+      </div>
+    </section>
+
+    <section class="track-table-wrap">
+      ${state.tracksList.length ? renderTrackTableHtml(state.tracksList, false) : '<div class="empty-state"><h3>Пусто</h3><p>Отметьте понравившиеся треки сердечком или добавьте музыку.</p></div>'}
+    </section>
+  `;
+
+  $('colPlayBtn').onclick = () => setQueueAndPlay(state.tracksList, 0);
+  $('colShuffleBtn').onclick = () => {
+    state.player.shuffle = true;
+    els.shuffleBtn.classList.add('active');
+    setQueueAndPlay(state.tracksList, 0);
+  };
+
+  bindTrackTableEvents(state.tracksList, false, null);
+}
+
+function renderBatchBannerHtml() {
+  const b = state.batchJob;
+  if (!b) return '';
+  const pct = b.total > 0 ? Math.round(((b.completed + b.failed) / b.total) * 100) : 100;
+  return `
+    <div class="batch-progress-banner">
+      <div style="min-width:190px">
+        <div style="font-size:13.5px;font-weight:700">${b.done ? 'Скачивание завершено' : `Скачивание: ${esc(b.label)}`}</div>
+        <div style="font-size:12px;color:var(--text-secondary)">${b.completed} из ${b.total}${b.current_track ? ` · ${esc(b.current_track)}` : ''}</div>
+      </div>
+      <div class="batch-bar-track"><div class="batch-bar-fill" style="width:${pct}%"></div></div>
+      ${b.done ? '<button class="pill-secondary" id="dismissBatchBtn">Скрыть</button>' : ''}
+    </div>
+  `;
+}
+
+async function startPlaylistDownload(playlistId) {
+  try {
+    const res = await api(`/api/playlists/${playlistId}/cache-all`, { method: 'POST' });
+    if (res.queued === 0) {
+      toast('Все треки плейлиста уже скачаны', 'ok');
+      return;
+    }
+    toast(`Запущено скачивание треков: ${res.queued}`, 'ok');
+    pollBatchJob(res.job_id);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function pollBatchJob(jobId) {
+  if (state.batchPollTimer) clearInterval(state.batchPollTimer);
+  const tick = async () => {
+    try {
+      const job = await api(`/api/jobs/${jobId}`);
+      state.batchJob = job;
+      if (state.activeView === 'playlist') {
+        const banner = document.querySelector('.batch-progress-banner');
+        if (banner) {
+          banner.outerHTML = renderBatchBannerHtml();
+        } else {
+          await renderPlaylistView();
+        }
+        const dismiss = $('dismissBatchBtn');
+        if (dismiss) dismiss.onclick = () => { state.batchJob = null; renderPlaylistView(); };
+      }
+      if (job.done) {
+        clearInterval(state.batchPollTimer);
+        state.batchPollTimer = null;
+        await loadPlaylists();
+        await reloadCurrentView();
+        toast(`Готово: скачано ${job.completed} из ${job.total}`, 'ok');
+      }
+    } catch {
+      clearInterval(state.batchPollTimer);
+      state.batchPollTimer = null;
+    }
+  };
+  tick();
+  state.batchPollTimer = setInterval(tick, 1400);
+}
+
+function renderTrackTableHtml(tracks, draggable) {
+  const rows = tracks
+    .map((t, idx) => {
+      const cov = coverSrc(t);
+      const isPlaying = state.player.currentTrack && state.player.currentTrack.id === t.id;
+      const eqPaused = !state.player.playing;
+      const isDl = state.downloadingIds.has(t.id);
+      const dlClass = t.is_cached ? 'cached' : '';
+      const dlTitle = t.is_cached ? 'Трек скачан офлайн' : 'Скачать трек офлайн';
+      const dlSvg = isDl
+        ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>'
+        : (t.is_cached
+            ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg>'
+            : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>');
+
+      return `
+        <div class="track-row ${isPlaying ? 'playing' : ''}" data-track-id="${t.id}" ${draggable ? 'draggable="true"' : ''}>
+          <div class="track-num-col">
+            ${isPlaying
+              ? `<div class="eq-bars ${eqPaused ? 'paused' : ''}"><span></span><span></span><span></span><span></span></div>`
+              : `<span class="track-num-text">${idx + 1}</span>`
+            }
+            <button class="track-row-play-btn" title="Воспроизвести">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+            </button>
+          </div>
+          <div class="track-main-col">
+            ${cov ? `<img class="track-thumb" src="${esc(cov)}" loading="lazy" alt="" />` : '<div class="track-thumb"></div>'}
+            <div class="track-text">
+              <div class="track-title">${esc(t.title)}</div>
+              <div class="track-sub">
+                ${t.is_explicit ? '<span class="explicit-badge">E</span>' : ''}
+                <span>${esc(t.artist)}</span>
+              </div>
+            </div>
+          </div>
+          <div class="track-source-col">${sourceBadge(t.source_type)}</div>
+          <div class="track-actions-col">
+            <button class="icon-btn dl-btn ${dlClass}" data-dl-id="${t.id}" title="${dlTitle}">${dlSvg}</button>
+            <button class="icon-btn like-btn ${t.is_liked ? 'liked' : ''}" data-like-id="${t.id}" title="Любимое">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="${t.is_liked ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+            </button>
+            <button class="icon-btn row-hover-only" data-ctx-id="${t.id}" title="Действия">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+            </button>
+          </div>
+          <div class="track-dur-col">${fmtMs(t.duration_ms)}</div>
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="track-table-head">
+      <div>#</div>
+      <div>Название</div>
+      <div class="col-source">Источник</div>
+      <div style="text-align:right">Действия</div>
+      <div style="text-align:right">Время</div>
+    </div>
+    <div>${rows}</div>
+  `;
+}
+
+function bindTrackTableEvents(tracks, draggable, playlistId) {
+  document.querySelectorAll('.track-row').forEach((row) => {
+    const id = Number(row.dataset.trackId);
+    row.ondblclick = () => playTrackFromList(id, tracks);
+    const playBtn = row.querySelector('.track-row-play-btn');
+    if (playBtn) playBtn.onclick = (e) => { e.stopPropagation(); playTrackFromList(id, tracks); };
+
+    const dlBtn = row.querySelector('[data-dl-id]');
+    if (dlBtn) dlBtn.onclick = (e) => { e.stopPropagation(); downloadSingleTrack(id, dlBtn); };
+
+    const likeBtn = row.querySelector('[data-like-id]');
+    if (likeBtn) likeBtn.onclick = (e) => { e.stopPropagation(); toggleTrackLike(id); };
+
+    const ctxBtn = row.querySelector('[data-ctx-id]');
+    if (ctxBtn) {
+      ctxBtn.onclick = (e) => {
+        e.stopPropagation();
+        const tr = tracks.find((x) => x.id === id);
+        if (tr) openTrackContextMenu(tr, e.clientX, e.clientY, playlistId);
+      };
+    }
+
+    row.oncontextmenu = (e) => {
+      e.preventDefault();
+      const tr = tracks.find((x) => x.id === id);
+      if (tr) openTrackContextMenu(tr, e.clientX, e.clientY, playlistId);
+    };
+
+    if (draggable && playlistId) {
+      row.ondragstart = () => { state.dragTrackId = id; };
+      row.ondragover = (e) => { e.preventDefault(); row.classList.add('drag-over'); };
+      row.ondragleave = () => row.classList.remove('drag-over');
+      row.ondrop = async (e) => {
+        e.preventDefault();
+        row.classList.remove('drag-over');
+        if (!state.dragTrackId || state.dragTrackId === id) return;
+        const order = tracks.map((t) => t.id);
+        const fromIdx = order.indexOf(state.dragTrackId);
+        const toIdx = order.indexOf(id);
+        if (fromIdx < 0 || toIdx < 0) return;
+        const [moved] = order.splice(fromIdx, 1);
+        order.splice(toIdx, 0, moved);
+        await api(`/api/playlists/${playlistId}/reorder`, { method: 'PUT', body: { track_ids: order } });
+        await renderPlaylistView();
+      };
+    }
+  });
+}
+
+async function downloadSingleTrack(trackId, btn) {
+  if (state.downloadingIds.has(trackId)) return;
+  state.downloadingIds.add(trackId);
+  if (btn) btn.disabled = true;
+  toast('Скачивание трека в офлайн-кэш...', 'ok');
+  try {
+    const updated = await api(`/api/tracks/${trackId}/cache`, { method: 'POST' });
+    state.downloadingIds.delete(trackId);
+    if (state.player.currentTrack && state.player.currentTrack.id === trackId) {
+      state.player.currentTrack = updated;
+    }
+    await loadPlaylists();
+    await reloadCurrentView();
+    toast(`Скачано: ${updated.title}`, 'ok');
+  } catch (err) {
+    state.downloadingIds.delete(trackId);
+    if (btn) btn.disabled = false;
+    toast(err.message || 'Не удалось скачать трек', 'err');
+  }
+}
+
+async function toggleTrackLike(trackId) {
+  try {
+    const updated = await api(`/api/tracks/${trackId}/like`, { method: 'POST', body: {} });
+    if (state.player.currentTrack && state.player.currentTrack.id === trackId) {
+      state.player.currentTrack.is_liked = updated.is_liked;
+      updateNowPlayingUI();
+    }
+    await reloadCurrentView();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+// =========================================================================
+// Infinite Discovery Feed & Search / Import
+// =========================================================================
+
+async function renderFeedView() {
+  els.viewContent.innerHTML = `
+    <div class="discover-page">
+      <div class="discover-hero">
+        <h1>Лента открытий</h1>
+        <p>Бесконечная подборка треков и видео из YouTube и SoundCloud по вашим интересам.</p>
+      </div>
+      <div class="card-title-row" style="margin-bottom:0">
+        <div class="chip-row" id="feedCategoryChips">
+          ${FEED_CATEGORIES.map((c) => `<button class="chip-btn ${state.feed.category === c.id ? 'active' : ''}" data-fcat="${c.id}">${esc(c.label)}</button>`).join('')}
+        </div>
+        <div class="platform-pills" id="feedPlatformPills">
+          ${['all', 'youtube', 'soundcloud'].map((p) => `<button class="platform-pill ${state.feed.platform === p ? 'active' : ''}" data-fplat="${p}">${p === 'all' ? 'Все' : (p === 'youtube' ? 'YouTube' : 'SoundCloud')}</button>`).join('')}
+        </div>
+      </div>
+      <div class="feed-grid" id="feedGrid"></div>
+      <div class="scroll-sentinel" id="feedSentinel">Загрузка подборки...</div>
+    </div>
+  `;
+
+  document.querySelectorAll('[data-fcat]').forEach((btn) => {
+    btn.onclick = () => {
+      state.feed.category = btn.dataset.fcat;
+      resetAndLoadFeed();
+      renderFeedView();
+    };
+  });
+  document.querySelectorAll('[data-fplat]').forEach((btn) => {
+    btn.onclick = () => {
+      state.feed.platform = btn.dataset.fplat;
+      resetAndLoadFeed();
+      renderFeedView();
+    };
+  });
+
+  if (!state.feed.items.length && !state.feed.loading) {
+    await loadMoreFeed();
+  } else {
+    renderFeedGrid();
+  }
+  setupFeedObserver();
+}
+
+function resetAndLoadFeed() {
+  state.feed.items = [];
+  state.feed.page = 0;
+  state.feed.hasMore = true;
+  state.feed.loading = false;
+}
+
+function setupFeedObserver() {
+  if (state.feedObserver) state.feedObserver.disconnect();
+  const sentinel = $('feedSentinel');
+  if (!sentinel) return;
+  state.feedObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        loadMoreFeed();
+      }
+    },
+    { root: els.viewContent, rootMargin: '260px' }
+  );
+  state.feedObserver.observe(sentinel);
+}
+
+async function loadMoreFeed() {
+  if (state.feed.loading || !state.feed.hasMore) return;
+  state.feed.loading = true;
+  const nextPage = state.feed.page + 1;
+  const sentinel = $('feedSentinel');
+  if (sentinel) sentinel.textContent = 'Загрузка треков...';
+
+  try {
+    const res = await api(`/api/media/feed?category=${encodeURIComponent(state.feed.category)}&platform=${encodeURIComponent(state.feed.platform)}&page=${nextPage}`);
+    state.feed.page = nextPage;
+    state.feed.hasMore = !!res.has_more;
+    const seen = new Set(state.feed.items.map(entryKey));
+    for (const item of res.items || []) {
+      const k = entryKey(item);
+      if (!seen.has(k)) {
+        seen.add(k);
+        state.feed.items.push(item);
+      }
+    }
+    renderFeedGrid();
+  } catch (err) {
+    if (sentinel) sentinel.textContent = err.message || 'Ошибка загрузки ленты';
+  } finally {
+    state.feed.loading = false;
+    const s = $('feedSentinel');
+    if (s) s.textContent = state.feed.hasMore ? 'Листайте вниз для продолжения' : 'Подборка просмотрена';
+  }
+}
+
+function renderFeedGrid() {
+  const grid = $('feedGrid');
+  if (!grid) return;
+  grid.innerHTML = state.feed.items
+    .map((item, idx) => {
+      const k = entryKey(item);
+      const added = state.feed.addedKeys.has(k);
+      const thumb = extThumbSrc(item.thumbnail);
+      return `
+        <div class="feed-card" data-fkey="${esc(k)}">
+          <div class="feed-thumb-wrap">
+            ${thumb ? `<img src="${esc(thumb)}" loading="lazy" alt="" />` : ''}
+            <div class="feed-thumb-badge">${sourceBadge(item.platform)}</div>
+            <button class="feed-play-overlay" data-ext-play="${esc(item.source_url || '')}" data-fidx="${idx}" title="Воспроизвести">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+            </button>
+          </div>
+          <div class="feed-card-title" title="${esc(item.title)}">${esc(item.title)}</div>
+          <div class="feed-card-sub">${esc(item.artist)} · ${fmtMs(item.duration_ms)}</div>
+          <div class="feed-card-footer">
+            <button class="${added ? 'pill-secondary active-accent' : 'pill-cta'}" style="width:100%;justify-content:center" data-fadd="${esc(k)}" ${added ? 'disabled' : ''}>
+              ${added ? 'Добавлено' : 'В плейлист'}
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  grid.querySelectorAll('[data-ext-play]').forEach((btn) => {
+    btn.onclick = () => playExternalItem(state.feed.items, Number(btn.dataset.fidx));
+  });
+  grid.querySelectorAll('[data-fadd]').forEach((btn) => {
+    btn.onclick = () => {
+      const item = state.feed.items.find((x) => entryKey(x) === btn.dataset.fadd);
+      if (item) addExternalEntryToTargetPlaylist(item, state.feed.addedKeys, state.feed.addingKeys, renderFeedGrid);
+    };
+  });
+  updatePlayButtons();
+}
+
+async function addExternalEntryToTargetPlaylist(entry, addedSet, addingSet, rerender) {
+  const k = entryKey(entry);
+  if (addedSet.has(k) || addingSet.has(k)) return;
+  addingSet.add(k);
+  const plId = state.activePlaylistId || (state.playlists[0] && state.playlists[0].id);
+  if (!plId) {
+    toast('Сначала создайте плейлист', 'err');
+    addingSet.delete(k);
+    return;
+  }
+  try {
+    await api(`/api/playlists/${plId}/tracks`, {
+      method: 'POST',
+      body: {
+        platform: entry.platform,
+        source_url: entry.source_url,
+        source_id: entry.source_id,
+        source_title: entry.source_title,
+        title: entry.title,
+        artist: entry.artist,
+        duration_ms: entry.duration_ms,
+        thumbnail: entry.thumbnail,
+        spotify_id: entry.spotify_id,
+        auto_cache: state.prefs.autoDownload,
+      },
+    });
+    addedSet.add(k);
+    addingSet.delete(k);
+    await loadPlaylists();
+    rerender();
+    toast(`Добавлено: ${entry.title}`, 'ok');
+  } catch (err) {
+    addingSet.delete(k);
+    toast(err.message, 'err');
+  }
+}
+
+function renderDiscoverView() {
+  const plOptions = state.playlists
+    .map((p) => `<option value="${p.id}" ${p.id === state.activePlaylistId ? 'selected' : ''}>${esc(p.name)}</option>`)
+    .join('');
+
+  els.viewContent.innerHTML = `
+    <div class="discover-page">
+      <div class="discover-hero">
+        <h1>Поиск и добавление музыки</h1>
+        <p>Ищите треки на YouTube и SoundCloud или вставляйте готовые ссылки и плейлисты из Spotify.</p>
+      </div>
+
+      <div class="glass-card">
+        <div class="card-title-row">
+          <h2>Поиск треков и видео</h2>
+          <div class="platform-pills" id="discPlatformPills">
+            ${['all', 'youtube', 'soundcloud'].map((p) => `<button class="platform-pill ${state.search.platform === p ? 'active' : ''}" data-splat="${p}">${p === 'all' ? 'Везде' : (p === 'youtube' ? 'YouTube' : 'SoundCloud')}</button>`).join('')}
+          </div>
+        </div>
+        <div class="input-row">
+          <input class="text-input grow" id="discSearchInput" value="${esc(state.search.query)}" placeholder="Введите название трека или исполнителя" />
+          <button class="pill-cta" id="discSearchBtn">Найти</button>
+        </div>
+        <div class="search-results-list" id="discSearchResults"></div>
+        <div id="discLoadMoreWrap" style="text-align:center;margin-top:12px"></div>
+      </div>
+
+      <div class="glass-card">
+        <div class="card-title-row">
+          <h2>Импорт по ссылке YouTube, SoundCloud или Spotify</h2>
+        </div>
+        <div class="input-row" style="margin-bottom:10px">
+          <input class="text-input grow" id="importUrlInput" placeholder="https://open.spotify.com/playlist/... или ссылка YouTube / SoundCloud" />
+          <select class="select-input" id="importUrlPlaylistSelect">
+            <option value="">Новый плейлист по ссылке</option>
+            ${plOptions}
+          </select>
+          <button class="pill-cta" id="importUrlBtn">Импортировать</button>
+        </div>
+        <input class="text-input" id="importNewNameInput" placeholder="Название нового плейлиста при импорте" style="width:100%" />
+      </div>
+
+      <div class="glass-card">
+        <div class="card-title-row">
+          <h2>Импорт списка треков или CSV</h2>
+        </div>
+        <textarea class="textarea-input" id="importTextArea" placeholder="Вставьте строки формата «Исполнитель — Название» или экспорт CSV из Spotify"></textarea>
+        <div class="input-row" style="margin-top:10px;justify-content:flex-end">
+          <input class="text-input" id="importTextPlaylistName" placeholder="Название нового плейлиста" />
+          <button class="pill-cta" id="importTextBtn">Импортировать список</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.querySelectorAll('[data-splat]').forEach((b) => {
+    b.onclick = () => {
+      state.search.platform = b.dataset.splat;
+      renderDiscoverView();
+    };
+  });
+
+  $('discSearchBtn').onclick = () => runMediaSearch(true);
+  $('discSearchInput').onkeydown = (e) => { if (e.key === 'Enter') runMediaSearch(true); };
+
+  $('importUrlBtn').onclick = async () => {
+    const url = $('importUrlInput').value.trim();
+    if (!url) return toast('Укажите ссылку', 'err');
+    const plSel = $('importUrlPlaylistSelect').value;
+    const newName = $('importNewNameInput').value.trim();
+    try {
+      toast('Чтение и импорт ссылки...', 'ok');
+      const res = await api('/api/media/import-url', {
+        method: 'POST',
+        body: {
+          url,
+          playlist_id: plSel ? Number(plSel) : null,
+          new_playlist_name: newName || null,
+          auto_cache: state.prefs.autoDownload,
+        },
+      });
+      await loadPlaylists();
+      toast(`Импортировано треков: ${(res.tracks || []).length}`, 'ok');
+      if (res.job_id) pollBatchJob(res.job_id);
+      if (res.playlist_id) await switchView('playlist', res.playlist_id);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  $('importTextBtn').onclick = async () => {
+    const text = $('importTextArea').value.trim();
+    if (!text) return toast('Вставьте список треков', 'err');
+    const newName = $('importTextPlaylistName').value.trim();
+    try {
+      const res = await api('/api/media/import-text', {
+        method: 'POST',
+        body: { text, new_playlist_name: newName || 'Импорт списка' },
+      });
+      await loadPlaylists();
+      toast(`Импортировано треков: ${(res.tracks || []).length}`, 'ok');
+      if (res.playlist_id) await switchView('playlist', res.playlist_id);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  renderSearchResults();
+}
+
+async function runMediaSearch(reset = true) {
+  const input = $('discSearchInput');
+  const q = input ? input.value.trim() : state.search.query;
+  if (!q) return toast('Введите запрос для поиска', 'err');
+  if (state.search.loading) return;
+
+  if (reset) {
+    state.search.query = q;
+    state.search.items = [];
+    state.search.page = 0;
+  }
+  state.search.loading = true;
+  const page = state.search.page + 1;
+  renderSearchResults();
+
+  try {
+    const res = await api(`/api/media/search?q=${encodeURIComponent(q)}&platform=${encodeURIComponent(state.search.platform)}&page=${page}&limit=10`);
+    state.search.page = page;
+    state.search.hasMore = !!res.has_more;
+    const seen = new Set(state.search.items.map(entryKey));
+    for (const item of res.items || []) {
+      const k = entryKey(item);
+      if (!seen.has(k)) {
+        seen.add(k);
+        state.search.items.push(item);
+      }
+    }
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    state.search.loading = false;
+    renderSearchResults();
+  }
+}
+
+function renderSearchResults() {
+  const box = $('discSearchResults');
+  const more = $('discLoadMoreWrap');
+  if (!box) return;
+
+  if (state.search.loading && !state.search.items.length) {
+    box.innerHTML = '<div style="padding:18px;color:var(--text-secondary)">Поиск...</div>';
+    if (more) more.innerHTML = '';
+    return;
+  }
+  if (!state.search.items.length) {
+    box.innerHTML = '';
+    if (more) more.innerHTML = '';
+    return;
+  }
+
+  box.innerHTML = state.search.items
+    .map((item, idx) => {
+      const k = entryKey(item);
+      const added = state.search.addedKeys.has(k);
+      const thumb = extThumbSrc(item.thumbnail);
+      return `
+        <div class="search-result-card">
+          ${thumb ? `<img class="result-thumb" src="${esc(thumb)}" loading="lazy" alt="" />` : '<div class="result-thumb"></div>'}
+          <div class="result-meta">
+            <div class="result-title">${esc(item.title)}</div>
+            <div class="result-sub">
+              <span>${esc(item.artist)}</span>
+              <span>·</span>
+              <span>${fmtMs(item.duration_ms)}</span>
+              ${sourceBadge(item.platform)}
+            </div>
+          </div>
+          <div class="result-actions">
+            <button class="icon-btn" data-ext-play="${esc(item.source_url || '')}" data-sidx="${idx}" title="Воспроизвести">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+            </button>
+            <button class="${added ? 'pill-secondary active-accent' : 'pill-cta'}" data-sadd="${esc(k)}" ${added ? 'disabled' : ''}>
+              ${added ? 'Добавлено' : 'Добавить'}
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  box.querySelectorAll('[data-ext-play]').forEach((btn) => {
+    btn.onclick = () => playExternalItem(state.search.items, Number(btn.dataset.sidx));
+  });
+  box.querySelectorAll('[data-sadd]').forEach((btn) => {
+    btn.onclick = () => {
+      const item = state.search.items.find((x) => entryKey(x) === btn.dataset.sadd);
+      if (item) addExternalEntryToTargetPlaylist(item, state.search.addedKeys, state.search.addingKeys, renderSearchResults);
+    };
+  });
+  updatePlayButtons();
+
+  if (more) {
+    more.innerHTML = state.search.hasMore
+      ? `<button class="pill-secondary" id="discLoadMoreBtn">${state.search.loading ? 'Загрузка...' : 'Загрузить ещё'}</button>`
+      : '';
+    const lb = $('discLoadMoreBtn');
+    if (lb) lb.onclick = () => runMediaSearch(false);
+  }
+}
+
+// =========================================================================
+// Context Menu & Modals (Playlists, Source Switch, Settings)
+// =========================================================================
+
+function closeContextMenu() {
+  els.contextMenu.classList.add('hidden');
+  state.contextTrack = null;
+}
+
+function openConfirmModal({ title, message, confirmLabel = 'Подтвердить', danger = false, onConfirm }) {
+  showModal(`
+    <h2 class="modal-title">${esc(title)}</h2>
+    <p class="modal-desc">${esc(message)}</p>
+    <div class="modal-actions">
+      <button class="pill-secondary" id="cfmCancelBtn">Отмена</button>
+      <button class="${danger ? 'pill-secondary pill-danger' : 'pill-cta'}" id="cfmOkBtn">${esc(confirmLabel)}</button>
+    </div>
+  `);
+  $('cfmCancelBtn').onclick = closeModal;
+  $('cfmOkBtn').onclick = async () => {
+    const btn = $('cfmOkBtn');
+    btn.disabled = true;
+    try {
+      await onConfirm();
+      closeModal();
+    } catch (err) {
+      btn.disabled = false;
+      toast(err.message || 'Ошибка', 'err');
+    }
+  };
+}
+
+function openConfirmDeletePlaylistModal(pl) {
+  openConfirmModal({
+    title: 'Удалить плейлист',
+    message: `Удалить плейлист «${pl.name}»? Треки останутся в разделе «Все треки», если они есть в медиатеке.`,
+    confirmLabel: 'Удалить',
+    danger: true,
+    onConfirm: async () => {
+      await api(`/api/playlists/${pl.id}`, { method: 'DELETE' });
+      if (state.activePlaylistId === pl.id) {
+        state.activePlaylistId = null;
+      }
+      await loadPlaylists();
+      await switchView('playlist');
+      toast('Плейлист удалён', 'ok');
+    },
+  });
+}
+
+function openPlaylistContextMenu(pl, x, y) {
+  const items = [
+    { id: 'plOpen', label: 'Открыть плейлист' },
+    { id: 'plDownload', label: 'Скачать плейлист офлайн' },
+    { id: 'plEdit', label: 'Переименовать' },
+    { sep: true },
+    { id: 'plDelete', label: 'Удалить плейлист', danger: true },
+  ];
+
+  els.contextMenu.innerHTML = items
+    .map((it) => it.sep
+      ? '<div class="context-sep"></div>'
+      : `<button class="context-item ${it.danger ? 'danger' : ''}" data-ctx-pl="${it.id}">${esc(it.label)}</button>`)
+    .join('');
+
+  els.contextMenu.classList.remove('hidden');
+  const rect = els.contextMenu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 10);
+  const top = Math.min(y, window.innerHeight - rect.height - 10);
+  els.contextMenu.style.left = `${Math.max(8, left)}px`;
+  els.contextMenu.style.top = `${Math.max(8, top)}px`;
+
+  els.contextMenu.querySelectorAll('[data-ctx-pl]').forEach((btn) => {
+    btn.onclick = async () => {
+      const act = btn.dataset.ctxPl;
+      closeContextMenu();
+      if (act === 'plOpen') await switchView('playlist', pl.id);
+      else if (act === 'plDownload') await startPlaylistDownload(pl.id);
+      else if (act === 'plEdit') openEditPlaylistModal(pl);
+      else if (act === 'plDelete') openConfirmDeletePlaylistModal(pl);
+    };
+  });
+}
+
+function openTrackContextMenu(track, x, y, playlistId) {
+  state.contextTrack = { track, playlistId };
+  const items = [
+    { id: 'playNext', label: 'Воспроизвести следующим' },
+    { id: 'addQueue', label: 'Добавить в очередь' },
+    { id: 'download', label: track.is_cached ? 'Обновить аудиокэш' : 'Скачать трек офлайн' },
+    { id: 'dlVideo', label: track.is_video_cached ? 'Обновить видеофон' : 'Скачать видеофон' },
+    { sep: true },
+    { id: 'switchSrc', label: 'Выбрать другой источник' },
+    { id: 'editMeta', label: 'Редактировать название' },
+  ];
+  if (playlistId) {
+    items.push({ id: 'removePl', label: 'Убрать из плейлиста', danger: true });
+  }
+  items.push({ id: 'deleteTr', label: 'Удалить из библиотеки', danger: true });
+
+  els.contextMenu.innerHTML = items
+    .map((it) => it.sep
+      ? '<div class="context-sep"></div>'
+      : `<button class="context-item ${it.danger ? 'danger' : ''}" data-ctx-act="${it.id}">${esc(it.label)}</button>`)
+    .join('');
+
+  els.contextMenu.classList.remove('hidden');
+  const rect = els.contextMenu.getBoundingClientRect();
+  const left = Math.min(x, window.innerWidth - rect.width - 10);
+  const top = Math.min(y, window.innerHeight - rect.height - 10);
+  els.contextMenu.style.left = `${Math.max(8, left)}px`;
+  els.contextMenu.style.top = `${Math.max(8, top)}px`;
+
+  els.contextMenu.querySelectorAll('[data-ctx-act]').forEach((btn) => {
+    btn.onclick = async () => {
+      const act = btn.dataset.ctxAct;
+      closeContextMenu();
+      if (act === 'playNext') addToQueue(track, true);
+      else if (act === 'addQueue') addToQueue(track, false);
+      else if (act === 'download') await downloadSingleTrack(track.id, null);
+      else if (act === 'dlVideo') {
+        try {
+          toast('Загрузка видеофона в офлайн...', 'ok');
+          await api(`/api/tracks/${track.id}/cache-video`, { method: 'POST' });
+          toast('Видеофон сохранён офлайн', 'ok');
+          if (state.player.currentTrack && state.player.currentTrack.id === track.id) {
+            setupTrackVideoBackground(track, false);
+          }
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      } else if (act === 'switchSrc') openSwitchSourceModal(track);
+      else if (act === 'editMeta') openEditTrackModal(track);
+      else if (act === 'removePl' && playlistId) {
+        await api(`/api/playlists/${playlistId}/tracks/${track.id}`, { method: 'DELETE' });
+        await loadPlaylists();
+        await reloadCurrentView();
+        toast('Трек убран из плейлиста', 'ok');
+      } else if (act === 'deleteTr') {
+        openConfirmModal({
+          title: 'Удалить трек',
+          message: `Удалить «${track.title}» из библиотеки?`,
+          confirmLabel: 'Удалить',
+          danger: true,
+          onConfirm: async () => {
+            await api(`/api/tracks/${track.id}`, { method: 'DELETE' });
+            await loadPlaylists();
+            await reloadCurrentView();
+            toast('Трек удалён', 'ok');
+          },
+        });
+      }
+    };
+  });
+}
+
+function showModal(html) {
+  els.modalDialog.innerHTML = html;
+  els.modalBackdrop.classList.remove('hidden');
+}
+
+function closeModal() {
+  els.modalBackdrop.classList.add('hidden');
+  els.modalDialog.innerHTML = '';
+}
+
+function openCreatePlaylistModal() {
+  showModal(`
+    <div class="modal-title">Новый плейлист</div>
+    <div class="modal-field">
+      <label>Название</label>
+      <input class="text-input" id="mPlName" placeholder="Любимая музыка" />
+    </div>
+    <div class="modal-field">
+      <label>Описание</label>
+      <input class="text-input" id="mPlDesc" placeholder="Необязательно" />
+    </div>
+    <div class="modal-actions">
+      <button class="pill-secondary" id="mCancelBtn">Отмена</button>
+      <button class="pill-cta" id="mCreateBtn">Создать</button>
+    </div>
+  `);
+  $('mCancelBtn').onclick = closeModal;
+  $('mCreateBtn').onclick = async () => {
+    const name = $('mPlName').value.trim();
+    if (!name) return toast('Укажите название', 'err');
+    const pl = await api('/api/playlists', {
+      method: 'POST',
+      body: { name, description: $('mPlDesc').value.trim() },
+    });
+    closeModal();
+    await loadPlaylists();
+    await switchView('playlist', pl.id);
+    toast('Плейлист создан', 'ok');
+  };
+}
+
+function openEditPlaylistModal(pl) {
+  showModal(`
+    <div class="modal-title">Редактировать плейлист</div>
+    <div class="modal-field">
+      <label>Название</label>
+      <input class="text-input" id="mPlEditName" value="${esc(pl.name)}" />
+    </div>
+    <div class="modal-field">
+      <label>Описание</label>
+      <input class="text-input" id="mPlEditDesc" value="${esc(pl.description)}" />
+    </div>
+    <div class="modal-actions">
+      <button class="pill-secondary" id="mCancelBtn">Отмена</button>
+      <button class="pill-cta" id="mSavePlBtn">Сохранить</button>
+    </div>
+  `);
+  $('mCancelBtn').onclick = closeModal;
+  $('mSavePlBtn').onclick = async () => {
+    await api(`/api/playlists/${pl.id}`, {
+      method: 'PATCH',
+      body: {
+        name: $('mPlEditName').value.trim(),
+        description: $('mPlEditDesc').value.trim(),
+      },
+    });
+    closeModal();
+    await loadPlaylists();
+    await renderPlaylistView();
+    toast('Плейлист обновлён', 'ok');
+  };
+}
+
+function openEditTrackModal(tr) {
+  showModal(`
+    <div class="modal-title">Редактировать трек</div>
+    <div class="modal-field">
+      <label>Название</label>
+      <input class="text-input" id="mTrTitle" value="${esc(tr.title)}" />
+    </div>
+    <div class="modal-field">
+      <label>Исполнитель</label>
+      <input class="text-input" id="mTrArtist" value="${esc(tr.artist)}" />
+    </div>
+    <div class="modal-actions">
+      <button class="pill-secondary" id="mCancelBtn">Отмена</button>
+      <button class="pill-cta" id="mSaveTrBtn">Сохранить</button>
+    </div>
+  `);
+  $('mCancelBtn').onclick = closeModal;
+  $('mSaveTrBtn').onclick = async () => {
+    await api(`/api/tracks/${tr.id}`, {
+      method: 'PATCH',
+      body: {
+        title: $('mTrTitle').value.trim(),
+        artist: $('mTrArtist').value.trim(),
+      },
+    });
+    closeModal();
+    await reloadCurrentView();
+    toast('Данные трека обновлены', 'ok');
+  };
+}
+
+function openSwitchSourceModal(tr) {
+  showModal(`
+    <div class="modal-title">Источник: ${esc(tr.title)}</div>
+    <div class="input-row" style="margin-bottom:12px">
+      <input class="text-input grow" id="mSrcQuery" value="${esc(`${tr.artist} ${tr.title}`)}" />
+      <button class="pill-cta" id="mSrcFindBtn">Найти</button>
+    </div>
+    <div class="search-results-list" id="mSrcResults" style="max-height:360px;overflow-y:auto"></div>
+    <div class="modal-actions">
+      <button class="pill-secondary" id="mSrcCloseBtn">Закрыть</button>
+    </div>
+  `);
+  $('mSrcCloseBtn').onclick = closeModal;
+  const doSearch = async () => {
+    const q = $('mSrcQuery').value.trim();
+    const box = $('mSrcResults');
+    box.innerHTML = '<div style="padding:12px;color:var(--text-secondary)">Поиск вариантов...</div>';
+    try {
+      const res = await api(`/api/media/search?q=${encodeURIComponent(q)}&platform=all&page=1&limit=8`);
+      const list = res.items || [];
+      box.innerHTML = list
+        .map((it, i) => `
+          <div class="search-result-card">
+            <img class="result-thumb" src="${esc(extThumbSrc(it.thumbnail))}" alt="" />
+            <div class="result-meta">
+              <div class="result-title">${esc(it.title)}</div>
+              <div class="result-sub">${esc(it.artist)} · ${fmtMs(it.duration_ms)} ${sourceBadge(it.platform)}</div>
+            </div>
+            <button class="pill-cta" data-pick-src="${i}">Выбрать</button>
+          </div>
+        `)
+        .join('');
+      box.querySelectorAll('[data-pick-src]').forEach((btn) => {
+        btn.onclick = async () => {
+          const picked = list[Number(btn.dataset.pickSrc)];
+          await api(`/api/tracks/${tr.id}/source`, {
+            method: 'POST',
+            body: {
+              platform: picked.platform,
+              source_url: picked.source_url,
+              source_id: picked.source_id,
+              source_title: picked.source_title,
+              duration_ms: picked.duration_ms,
+              thumbnail: picked.thumbnail,
+            },
+          });
+          closeModal();
+          await reloadCurrentView();
+          toast('Источник заменён', 'ok');
+        };
+      });
+    } catch (err) {
+      box.innerHTML = `<div style="padding:12px;color:var(--danger)">${esc(err.message)}</div>`;
+    }
+  };
+  $('mSrcFindBtn').onclick = doSearch;
+  doSearch();
+}
+
+async function openSettingsModal(initialTab = 'appearance') {
+  try {
+    const s = await api('/api/settings');
+    applySettingsPayload(s);
+  } catch {}
+
+  const s = state.serverSettings || {};
+  const cc = state.prefs.customColors;
+  let activeTab = initialTab;
+
+  const render = () => {
+    showModal(`
+      <div class="modal-title">Настройки AmorikFM</div>
+      <div class="modal-tabs">
+        <button class="modal-tab ${activeTab === 'appearance' ? 'active' : ''}" data-stab="appearance">Оформление</button>
+        <button class="modal-tab ${activeTab === 'playback' ? 'active' : ''}" data-stab="playback">Воспроизведение и сеть</button>
+        <button class="modal-tab ${activeTab === 'system' ? 'active' : ''}" data-stab="system">Система и перенос</button>
+      </div>
+
+      ${activeTab === 'appearance' ? `
+        <div class="modal-field">
+          <label>Цветовая тема</label>
+          <div class="theme-grid">
+            ${THEMES.map((t) => `
+              <button class="theme-swatch-btn ${state.prefs.theme === t.id ? 'active' : ''}" data-theme-id="${t.id}">
+                <span class="swatch-dot" style="background:${t.color}"></span>
+                <span>${esc(t.name)}</span>
+              </button>
+            `).join('')}
+          </div>
+          <div class="custom-colors-grid ${state.prefs.theme === 'custom' ? '' : 'hidden'}" id="customColorsPanel">
+            <label class="color-pick-item">
+              <input type="color" id="ccAccent" value="${esc(cc.accent)}" />
+              <span>Акцент</span>
+            </label>
+            <label class="color-pick-item">
+              <input type="color" id="ccBase" value="${esc(cc.bg_base)}" />
+              <span>Фон панелей</span>
+            </label>
+            <label class="color-pick-item">
+              <input type="color" id="ccElev" value="${esc(cc.bg_elevated)}" />
+              <span>Карточки</span>
+            </label>
+            <label class="color-pick-item">
+              <input type="color" id="ccText" value="${esc(cc.text_primary)}" />
+              <span>Текст</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Фоновое изображение</div>
+            <div class="setting-row-desc">Показывается на фоне интерфейса и автоматически скрывается во время видеофона</div>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="pill-secondary" id="sUploadBgBtn">Выбрать</button>
+            ${state.customBgUrl ? '<button class="pill-secondary pill-danger" id="sRemoveBgBtn">Убрать</button>' : ''}
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Эффект матового стекла</div>
+            <div class="setting-row-desc">Полупрозрачные панели с размытием поверх видео или своей картинки</div>
+          </div>
+          <input type="checkbox" class="switch-input" id="sGlassBlur" ${state.prefs.glassBlur ? 'checked' : ''} />
+        </div>
+      ` : ''}
+
+      ${activeTab === 'playback' ? `
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Режим быстродействия</div>
+            <div class="setting-row-desc">Отключает размытие стекла, анимации и видеофон для снижения нагрузки на ПК</div>
+          </div>
+          <input type="checkbox" class="switch-input" id="sPerfMode" ${state.prefs.perfMode ? 'checked' : ''} />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Экономия трафика</div>
+            <div class="setting-row-desc">Не загружает видеофоны из сети при слабом интернете, но сохраняет воспроизведение уже скачанных видео</div>
+          </div>
+          <input type="checkbox" class="switch-input" id="sDataSaver" ${state.prefs.dataSaver ? 'checked' : ''} />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Автоматическое скачивание треков</div>
+            <div class="setting-row-desc">Если выключено, треки играют сразу потоково, а скачать можно вручную кнопкой на треке или плейлисте</div>
+          </div>
+          <input type="checkbox" class="switch-input" id="sAutoDownload" ${state.prefs.autoDownload ? 'checked' : ''} />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Видеофон для YouTube</div>
+            <div class="setting-row-desc">Отображение видеоряда позади интерфейса со стеклом</div>
+          </div>
+          <select class="select-input" id="sVideoBgMode">
+            <option value="auto" ${state.prefs.videoBgMode === 'auto' ? 'selected' : ''}>Для клипов</option>
+            <option value="always" ${state.prefs.videoBgMode === 'always' ? 'selected' : ''}>Всегда</option>
+            <option value="off" ${state.prefs.videoBgMode === 'off' ? 'selected' : ''}>Выключен</option>
+          </select>
+        </div>
+
+        <div class="setting-row" style="border-bottom:none">
+          <div>
+            <div class="setting-row-title">Локальный кэш</div>
+            <div class="setting-row-desc">Аудио: ${s.audio_cache_mb || 0} МБ · Видео: ${s.video_cache_mb || 0} МБ</div>
+          </div>
+          <button class="pill-secondary" id="sClearVideoBtn">Очистить кэш видео</button>
+        </div>
+      ` : ''}
+
+      ${activeTab === 'system' ? `
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Автозапуск Windows</div>
+            <div class="setting-row-desc">Открывать AmorikFM при входе в систему</div>
+          </div>
+          <input type="checkbox" class="switch-input" id="sAutostart" ${s.autostart ? 'checked' : ''} />
+        </div>
+
+        ${typeof s.minimize_to_tray === 'boolean' ? `
+          <div class="setting-row">
+            <div>
+              <div class="setting-row-title">Сворачивать в трей при закрытии</div>
+              <div class="setting-row-desc">Продолжать воспроизведение в системном трее Windows вместо выхода</div>
+            </div>
+            <input type="checkbox" class="switch-input" id="sMinimizeToTray" ${s.minimize_to_tray ? 'checked' : ''} />
+          </div>
+        ` : ''}
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Перенос медиатеки на другое устройство</div>
+            <div class="setting-row-desc">Экспорт и импорт плейлистов, лайков и темы через обычный файл JSON</div>
+          </div>
+          <button class="pill-cta" id="sOpenTransferBtn">Открыть перенос</button>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.0')})</div>
+            <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+            <button class="pill-secondary" id="sCheckUpdateBtn">Проверить</button>
+            <button class="pill-cta hidden" id="sInstallUpdateBtn">Обновить</button>
+          </div>
+        </div>
+
+        <div class="setting-row" style="border-bottom:none">
+          <div>
+            <div class="setting-row-title">Исправление обложек</div>
+            <div class="setting-row-desc">Восстановить индивидуальные обложки для треков из Spotify без потери данных</div>
+          </div>
+          <button class="pill-secondary" id="sRepairCoversBtn">Исправить</button>
+        </div>
+      ` : ''}
+
+      <div class="modal-actions">
+        <button class="pill-cta" id="sCloseModalBtn">Готово</button>
+      </div>
+    `);
+
+    document.querySelectorAll('[data-stab]').forEach((b) => {
+      b.onclick = () => { activeTab = b.dataset.stab; render(); };
+    });
+    $('sCloseModalBtn').onclick = closeModal;
+
+    if (activeTab === 'appearance') {
+      document.querySelectorAll('[data-theme-id]').forEach((btn) => {
+        btn.onclick = async () => {
+          state.prefs.theme = btn.dataset.themeId;
+          applyVisualPrefs();
+          render();
+          await saveServerSettings({ theme: state.prefs.theme });
+        };
+      });
+
+      const onColorChange = async () => {
+        state.prefs.customColors = {
+          accent: $('ccAccent').value,
+          bg_base: $('ccBase').value,
+          bg_elevated: $('ccElev').value,
+          text_primary: $('ccText').value,
+        };
+        applyVisualPrefs();
+        await saveServerSettings({ theme: 'custom', custom_colors: state.prefs.customColors });
+      };
+      ['ccAccent', 'ccBase', 'ccElev', 'ccText'].forEach((id) => {
+        const el = $(id);
+        if (el) el.onchange = onColorChange;
+      });
+
+      $('sUploadBgBtn').onclick = () => els.customBgInput.click();
+      const remBg = $('sRemoveBgBtn');
+      if (remBg) {
+        remBg.onclick = async () => {
+          const upd = await api('/api/settings/background', { method: 'DELETE' });
+          applySettingsPayload(upd);
+          render();
+          toast('Фоновое изображение удалено', 'ok');
+        };
+      }
+      $('sGlassBlur').onchange = async (e) => {
+        state.prefs.glassBlur = e.target.checked;
+        applyVisualPrefs();
+        await saveServerSettings({ glass_blur: state.prefs.glassBlur });
+      };
+    }
+
+    if (activeTab === 'playback') {
+      $('sPerfMode').onchange = async (e) => {
+        state.prefs.perfMode = e.target.checked;
+        applyVisualPrefs();
+        await saveServerSettings({ perf_mode: state.prefs.perfMode });
+        if (!state.prefs.perfMode && state.player.currentTrack) {
+          setupTrackVideoBackground(state.player.currentTrack);
+        } else {
+          clearBgVideo();
+        }
+      };
+      $('sDataSaver').onchange = async (e) => {
+        state.prefs.dataSaver = e.target.checked;
+        applyVisualPrefs();
+        await saveServerSettings({ data_saver: state.prefs.dataSaver });
+        if (state.player.currentTrack) setupTrackVideoBackground(state.player.currentTrack);
+      };
+      $('sAutoDownload').onchange = async (e) => {
+        state.prefs.autoDownload = e.target.checked;
+        applyVisualPrefs();
+        await saveServerSettings({ auto_download: state.prefs.autoDownload });
+      };
+      $('sVideoBgMode').onchange = async (e) => {
+        state.prefs.videoBgMode = e.target.value;
+        applyVisualPrefs();
+        await saveServerSettings({ video_bg_mode: state.prefs.videoBgMode });
+        if (state.player.currentTrack) setupTrackVideoBackground(state.player.currentTrack);
+      };
+      $('sClearVideoBtn').onclick = async () => {
+        const res = await api('/api/settings/clear-video-cache', { method: 'POST' });
+        const fresh = await api('/api/settings');
+        applySettingsPayload(fresh);
+        render();
+        toast(`Удалено файлов видеокэша: ${res.removed || 0}`, 'ok');
+      };
+    }
+
+    if (activeTab === 'system') {
+      $('sAutostart').onchange = async (e) => {
+        await saveServerSettings({ autostart: e.target.checked });
+      };
+      const trayChk = $('sMinimizeToTray');
+      if (trayChk) {
+        trayChk.onchange = async (e) => {
+          await saveServerSettings({ minimize_to_tray: e.target.checked });
+        };
+      }
+      $('sOpenTransferBtn').onclick = openTransferModal;
+
+      let latestUpdateInfo = null;
+      $('sCheckUpdateBtn').onclick = async () => {
+        const st = $('sUpdateStatus');
+        const btn = $('sCheckUpdateBtn');
+        const instBtn = $('sInstallUpdateBtn');
+        btn.disabled = true;
+        st.textContent = 'Проверка обновлений на GitHub...';
+        try {
+          const info = await api('/api/app/update-check');
+          latestUpdateInfo = info;
+          if (info.has_update) {
+            st.textContent = `Доступна версия v${info.latest_version}${info.notes ? ' — ' + info.notes.slice(0, 90) : ''}`;
+            instBtn.classList.remove('hidden');
+            instBtn.textContent = `Обновить до v${info.latest_version}`;
+          } else {
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.0'}`;
+            instBtn.classList.add('hidden');
+          }
+        } catch (err) {
+          st.textContent = err.message || 'Не удалось проверить GitHub';
+          instBtn.classList.add('hidden');
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
+      $('sInstallUpdateBtn').onclick = async () => {
+        const instBtn = $('sInstallUpdateBtn');
+        const st = $('sUpdateStatus');
+        instBtn.disabled = true;
+        st.textContent = 'Скачивание обновления...';
+        try {
+          const res = await api('/api/app/update-install', {
+            method: 'POST',
+            body: { download_url: latestUpdateInfo ? latestUpdateInfo.download_url : null },
+          });
+          if (res.restarting) {
+            st.textContent = 'Запущен установщик обновления — данные сохранятся, приложение перезапустится.';
+            toast('Запущен установщик обновления', 'ok');
+          } else if (res.android_installer) {
+            st.textContent = 'Открыт установщик Android. Подтвердите обновление поверх текущей версии.';
+            toast('Подтвердите обновление на экране', 'ok');
+          } else {
+            st.textContent = 'Обновление готово.';
+          }
+        } catch (err) {
+          st.textContent = err.message || 'Не удалось загрузить обновление';
+          toast(err.message || 'Ошибка обновления', 'err');
+        } finally {
+          instBtn.disabled = false;
+        }
+      };
+
+      $('sRepairCoversBtn').onclick = async () => {
+        const btn = $('sRepairCoversBtn');
+        btn.disabled = true;
+        btn.textContent = 'Проверка...';
+        try {
+          const res = await api('/api/app/repair-covers', { method: 'POST' });
+          await loadPlaylists();
+          await reloadCurrentView();
+          toast(`Обложки обновлены: ${res.repaired || 0}`, 'ok');
+        } catch (err) {
+          toast(err.message || 'Ошибка восстановления обложек', 'err');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'Исправить';
+        }
+      };
+    }
+  };
+
+  render();
+}
+
+async function likeCurrentTrack() {
+  const tr = state.player.currentTrack;
+  if (!tr) return;
+  if (!tr.isExternal && tr.id) {
+    await toggleTrackLike(tr.id);
+    return;
+  }
+  try {
+    const entry = tr.rawEntry || {
+      platform: tr.source_type || 'youtube',
+      source_url: tr.source_url,
+      source_id: tr.source_id,
+      source_title: tr.source_title || tr.title,
+      title: tr.title,
+      artist: tr.artist,
+      duration_ms: tr.duration_ms || 0,
+      thumbnail: tr.cover_remote_url || null,
+    };
+    let plId = state.activePlaylistId || (state.playlists[0] && state.playlists[0].id);
+    if (!plId) {
+      const created = await api('/api/playlists', {
+        method: 'POST',
+        body: { name: 'Мой плейлист', description: '', author: 'AmorikFM' },
+      });
+      plId = created.id;
+      state.activePlaylistId = plId;
+    }
+    const res = await api(`/api/playlists/${plId}/tracks`, {
+      method: 'POST',
+      body: {
+        platform: entry.platform,
+        source_url: entry.source_url,
+        source_id: entry.source_id,
+        source_title: entry.source_title,
+        title: entry.title,
+        artist: entry.artist,
+        duration_ms: entry.duration_ms || 0,
+        thumbnail: entry.thumbnail || null,
+        spotify_id: entry.spotify_id || null,
+        auto_cache: false,
+      },
+    });
+    const saved = res.track || res;
+    const liked = await api(`/api/tracks/${saved.id}/like`, { method: 'POST', body: { liked: true } });
+    const updatedTrack = { ...liked, stream_url: tr.stream_url || liked.stream_url };
+    state.player.currentTrack = updatedTrack;
+    const idx = state.player.order[state.player.cursor];
+    if (idx !== undefined && state.player.queue[idx]) {
+      state.player.queue[idx] = updatedTrack;
+    }
+    updateNowPlayingUI();
+    updatePlayButtons();
+    renderQueueDrawer();
+    await loadPlaylists();
+    toast(`Добавлено в Любимое: ${updatedTrack.title}`, 'ok');
+  } catch (err) {
+    toast(err.message || 'Ошибка', 'err');
+  }
+}
+
+// =========================================================================
+// Event Wiring & Startup
+// =========================================================================
+
+function bindEvents() {
+  els.navHomeBtn.onclick = () => {
+    const pinned = state.playlists.find((p) => p.is_pinned) || state.playlists[0];
+    switchView('playlist', pinned ? pinned.id : state.activePlaylistId);
+  };
+  els.navFeedBtn.onclick = () => switchView('feed');
+  els.navDiscoverBtn.onclick = () => switchView('discover');
+  els.navLikedBtn.onclick = () => switchView('liked');
+  els.navAllBtn.onclick = () => switchView('all');
+
+  document.querySelectorAll('.mobile-nav-btn[data-mnav]').forEach((btn) => {
+    btn.onclick = () => switchView(btn.dataset.mnav);
+  });
+
+  els.createPlaylistBtn.onclick = openCreatePlaylistModal;
+  els.quickAddMediaBtn.onclick = () => switchView('discover');
+  els.settingsBtn.onclick = () => openSettingsModal('appearance');
+  els.transferBtn.onclick = openTransferModal;
+
+  els.profileFileInput.onchange = async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      await importProfilePayload(parsed, transferOpts.mode, transferOpts.applyTheme);
+    } catch (err) {
+      toast(err.message || 'Не удалось прочитать файл профиля', 'err');
+    }
+  };
+
+  els.perfModeBtn.onclick = async () => {
+    state.prefs.perfMode = !state.prefs.perfMode;
+    applyVisualPrefs();
+    await saveServerSettings({ perf_mode: state.prefs.perfMode });
+    if (state.prefs.perfMode) clearBgVideo();
+    else if (state.player.currentTrack) setupTrackVideoBackground(state.player.currentTrack);
+    toast(state.prefs.perfMode ? 'Режим быстродействия включён' : 'Режим быстродействия выключен', 'ok');
+  };
+
+  els.uploadLocalBtn.onclick = () => {
+    state.uploadTargetPlaylistId = state.activeView === 'playlist' ? state.activePlaylistId : null;
+    els.localAudioFileInput.click();
+  };
+
+  els.localAudioFileInput.onchange = async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const fd = new FormData();
+    fd.append('file', file);
+    if (state.uploadTargetPlaylistId) fd.append('playlist_id', String(state.uploadTargetPlaylistId));
+    try {
+      toast('Загрузка аудиофайла...', 'ok');
+      const tr = await api('/api/tracks/upload', { method: 'POST', body: fd });
+      await loadPlaylists();
+      await reloadCurrentView();
+      toast(`Добавлен файл: ${tr.title}`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  els.playlistCoverInput.onchange = async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    const plId = state.coverTargetPlaylistId;
+    if (!file || !plId) return;
+    const fd = new FormData();
+    fd.append('file', file);
+    try {
+      await api(`/api/playlists/${plId}/cover`, { method: 'POST', body: fd });
+      await loadPlaylists();
+      await renderPlaylistView();
+      toast('Обложка обновлена', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  els.customBgInput.onchange = async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const fd = new FormData();
+    fd.append('file', file);
+    try {
+      const upd = await api('/api/settings/background', { method: 'POST', body: fd });
+      applySettingsPayload(upd);
+      if (!els.modalBackdrop.classList.contains('hidden')) {
+        openSettingsModal('appearance');
+      }
+      toast('Фоновое изображение установлено', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  };
+
+  els.globalFilterInput.oninput = () => {
+    state.filterQuery = els.globalFilterInput.value;
+    els.clearGlobalSearchBtn.classList.toggle('hidden', !state.filterQuery);
+    if (state.activeView === 'playlist' || state.activeView === 'liked' || state.activeView === 'all') {
+      reloadCurrentView();
+    }
+  };
+  els.clearGlobalSearchBtn.onclick = () => {
+    state.filterQuery = '';
+    els.globalFilterInput.value = '';
+    els.clearGlobalSearchBtn.classList.add('hidden');
+    reloadCurrentView();
+  };
+
+  els.queueToggleBtn.onclick = () => {
+    state.queueDrawerOpen = !state.queueDrawerOpen;
+    els.queueDrawer.classList.toggle('hidden', !state.queueDrawerOpen);
+    els.queueToggleBtn.classList.toggle('active-accent', state.queueDrawerOpen);
+  };
+  els.closeQueueBtn.onclick = () => {
+    state.queueDrawerOpen = false;
+    els.queueDrawer.classList.add('hidden');
+    els.queueToggleBtn.classList.remove('active-accent');
+  };
+  els.clearQueueBtn.onclick = () => {
+    if (!state.player.currentTrack) return;
+    state.player.queue = [state.player.currentTrack];
+    state.player.order = [0];
+    state.player.cursor = 0;
+    renderQueueDrawer();
+  };
+
+  els.playPauseBtn.onclick = togglePlayPause;
+  els.nextBtn.onclick = () => playNext(true);
+  els.prevBtn.onclick = playPrev;
+  els.shuffleBtn.onclick = toggleShuffle;
+  els.repeatBtn.onclick = toggleRepeat;
+  els.playerLikeBtn.onclick = likeCurrentTrack;
+
+  if (els.videoBgQuickBtn) {
+    els.videoBgQuickBtn.onclick = async () => {
+      if (state.prefs.perfMode) {
+        return toast('Выключите режим быстродействия для показа видеофона', 'ok');
+      }
+      const next = state.prefs.videoBgMode === 'off' ? 'always' : 'off';
+      state.prefs.videoBgMode = next;
+      applyVisualPrefs();
+      await saveServerSettings({ video_bg_mode: next });
+      if (next === 'off') clearBgVideo();
+      else if (state.player.currentTrack) setupTrackVideoBackground(state.player.currentTrack, true);
+    };
+  }
+
+  const getDurationSec = () => {
+    if (Number.isFinite(els.audioPlayer.duration) && els.audioPlayer.duration > 0) {
+      return els.audioPlayer.duration;
+    }
+    return ((state.player.currentTrack && state.player.currentTrack.duration_ms) || 0) / 1000;
+  };
+
+  const applySeekFromSlider = (slider) => {
+    const dur = getDurationSec();
+    const ratio = Math.max(0, Math.min(1, Number(slider.value) / 1000));
+    const targetSec = ratio * dur;
+    setSeekUi(targetSec, dur);
+    if (dur > 0 && Number.isFinite(targetSec)) {
+      try {
+        els.audioPlayer.currentTime = targetSec;
+      } catch {}
+    }
+    state.player.seeking = false;
+  };
+
+  const bindSeek = (slider) => {
+    if (!slider) return;
+    slider.onpointerdown = () => { state.player.seeking = true; };
+    slider.ontouchstart = () => { state.player.seeking = true; };
+    slider.oninput = () => {
+      state.player.seeking = true;
+      const dur = getDurationSec();
+      const ratio = Math.max(0, Math.min(1, Number(slider.value) / 1000));
+      setSeekUi(ratio * dur, dur);
+    };
+    slider.onchange = () => applySeekFromSlider(slider);
+    slider.onpointerup = () => {
+      if (state.player.seeking) applySeekFromSlider(slider);
+    };
+    slider.ontouchend = () => {
+      if (state.player.seeking) applySeekFromSlider(slider);
+    };
+    slider.onblur = () => { state.player.seeking = false; };
+  };
+  bindSeek(els.seekSlider);
+  bindSeek(els.mobileSeekSlider);
+
+  const handleVolumeSlider = () => {
+    const sliderPct = Math.max(0, Math.min(100, Number(els.volumeSlider.value) || 0));
+    const vol = sliderPct / 100;
+    state.player.volume = vol;
+    if (vol > 0) {
+      state.player.lastVolume = vol;
+    }
+    state.player.muted = vol === 0;
+    els.audioPlayer.muted = vol === 0;
+    els.audioPlayer.volume = vol;
+    localStorage.setItem('amorik_volume', String(vol));
+    setVolumeUi(vol, state.player.muted);
+  };
+  els.volumeSlider.oninput = handleVolumeSlider;
+  els.volumeSlider.onchange = handleVolumeSlider;
+
+  els.muteBtn.onclick = () => {
+    const isCurrentlySilent = state.player.muted || state.player.volume === 0 || els.audioPlayer.muted;
+    if (isCurrentlySilent) {
+      const restored = state.player.volume > 0 ? state.player.volume : (state.player.lastVolume || 0.85);
+      state.player.volume = restored;
+      state.player.muted = false;
+      els.audioPlayer.muted = false;
+      els.audioPlayer.volume = restored;
+      localStorage.setItem('amorik_volume', String(restored));
+      setVolumeUi(restored, false);
+    } else {
+      state.player.lastVolume = state.player.volume > 0 ? state.player.volume : 0.85;
+      state.player.muted = true;
+      els.audioPlayer.muted = true;
+      setVolumeUi(state.player.volume, true);
+    }
+  };
+
+  els.playerNowTap.onclick = () => {
+    if (window.innerWidth <= 768 && state.player.currentTrack) {
+      els.mobilePlayerSheet.classList.remove('hidden');
+    }
+  };
+  els.closeMobileSheetBtn.onclick = () => els.mobilePlayerSheet.classList.add('hidden');
+  els.mobileSheetLikeBtn.onclick = likeCurrentTrack;
+  els.mPlayBtn.onclick = togglePlayPause;
+  els.mNextBtn.onclick = () => playNext(true);
+  els.mPrevBtn.onclick = playPrev;
+  els.mShuffleBtn.onclick = toggleShuffle;
+  els.mRepeatBtn.onclick = toggleRepeat;
+
+  els.modalBackdrop.onclick = (e) => {
+    if (e.target === els.modalBackdrop) closeModal();
+  };
+  document.addEventListener('click', (e) => {
+    if (!els.contextMenu.classList.contains('hidden') && !els.contextMenu.contains(e.target)) {
+      closeContextMenu();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeContextMenu();
+      closeModal();
+    }
+    if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(document.activeElement.tagName)) {
+      e.preventDefault();
+      togglePlayPause();
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (els.bgVideo && !els.bgVideo.paused) els.bgVideo.pause();
+      pushNativeAndStoreState(true);
+    } else if (typeof window.__amorikOnResume === 'function') {
+      window.__amorikOnResume();
+    }
+  });
+  window.addEventListener('pagehide', () => pushNativeAndStoreState(true));
+}
+
+async function boot() {
+  initEls();
+  applyVisualPrefs();
+  initAudioListeners();
+  bindEvents();
+
+  try {
+    const settings = await api('/api/settings').catch(() => null);
+    if (settings) applySettingsPayload(settings);
+    await loadPlaylists();
+    restorePlayerSnapshot();
+    await switchView('playlist', state.activePlaylistId);
+  } catch (err) {
+    toast(err.message || 'Ошибка инициализации', 'err');
+  }
+}
+
+document.addEventListener('DOMContentLoaded', boot);

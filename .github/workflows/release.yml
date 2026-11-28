@@ -1,0 +1,155 @@
+name: Build and Release AmorikFM
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Download yt-dlp and ffmpeg tools
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path bin -Force | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "bin/yt-dlp.exe"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
+          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_tmp" -Force
+          $ff = Get-ChildItem -Path "ffmpeg_tmp" -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+          Copy-Item $ff.FullName "bin/ffmpeg.exe" -Force
+          Remove-Item "ffmpeg.zip", "ffmpeg_tmp" -Recurse -Force
+
+      - name: Run tests and build release binaries
+        shell: pwsh
+        run: |
+          cargo test --workspace -- --test-threads=1
+          cargo build --release --workspace
+          Copy-Item target/release/spotik-desktop.exe AmorikFM.exe -Force
+          Copy-Item target/release/spotik-server.exe AmorikFMServer.exe -Force
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ver = "2.1.0"
+          if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $ver = $matches[1] }
+          $root = (Get-Location).Path
+          $iss = @"
+          [Setup]
+          AppId={{8F4C71A2-3D5E-4B19-9A22-0E7A61C9D401}
+          AppName=AmorikFM
+          AppVersion=$ver
+          AppPublisher=AmorikFM
+          DefaultDirName={localappdata}\Programs\AmorikFM
+          DefaultGroupName=AmorikFM
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          OutputDir=$root
+          OutputBaseFilename=AmorikFM_Setup
+          SetupIconFile=$root\src-tauri\icons\icon.ico
+          UninstallDisplayIcon={app}\AmorikFM.exe
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+
+          [Languages]
+          Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+          Name: "english"; MessagesFile: "compiler:Default.isl"
+
+          [Tasks]
+          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+          [Dirs]
+          Name: "{app}\data"
+          Name: "{app}\bin"
+
+          [Files]
+          Source: "$root\AmorikFM.exe"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "$root\AmorikFMServer.exe"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "$root\start.bat"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "$root\README.md"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "$root\bin\yt-dlp.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+          Source: "$root\bin\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{group}\AmorikFM"; Filename: "{app}\AmorikFM.exe"
+          Name: "{group}\AmorikFM Web"; Filename: "{app}\AmorikFMServer.exe"
+          Name: "{group}\{cm:UninstallProgram,AmorikFM}"; Filename: "{uninstallexe}"
+          Name: "{autodesktop}\AmorikFM"; Filename: "{app}\AmorikFM.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\AmorikFM.exe"; Description: "{cm:LaunchProgram,AmorikFM}"; Flags: nowait postinstall skipifsilent
+          "@
+          Set-Content -Path "$root\setup_ci.iss" -Value $iss -Encoding UTF8
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "$root\setup_ci.iss"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: AmorikFM_Setup.exe
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Android APK
+        run: |
+          gradle -p android assembleRelease --no-daemon
+          cp android/app/build/outputs/apk/release/app-release.apk AmorikFM.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: AmorikFM.apk
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*'
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            AmorikFM_Setup.exe
+            AmorikFM.apk
+          generate_release_notes: true

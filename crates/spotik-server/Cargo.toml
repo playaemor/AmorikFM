@@ -1,0 +1,8 @@
+[package]
+name = "spotik-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+spotik-core = { path = "../spotik-core" }
+tokio = { version = "1", features = ["full"] }

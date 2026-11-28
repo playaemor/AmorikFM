@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AmorikFM" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#0e131b</item>
+        <item name="android:statusBarColor">#070a0f</item>
+        <item name="android:navigationBarColor">#070a0f</item>
+        <item name="colorPrimary">#00e5a3</item>
+        <item name="colorPrimaryDark">#070a0f</item>
+        <item name="colorAccent">#00e5a3</item>
+    </style>
+</resources>

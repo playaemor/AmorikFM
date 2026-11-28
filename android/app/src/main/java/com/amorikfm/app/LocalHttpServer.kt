@@ -1,0 +1,1096 @@
+package com.amorikfm.app
+
+import android.content.Context
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.RandomAccessFile
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLDecoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+data class BatchJobState(
+    val jobId: String,
+    val label: String,
+    val total: Int,
+    @Volatile var completed: Int = 0,
+    @Volatile var failed: Int = 0,
+    @Volatile var currentTrack: String? = null,
+    @Volatile var done: Boolean = false
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("job_id", jobId)
+        .put("label", label)
+        .put("total", total)
+        .put("completed", completed)
+        .put("failed", failed)
+        .put("current_track", currentTrack ?: JSONObject.NULL)
+        .put("errors", JSONArray())
+        .put("done", done)
+}
+
+class LocalHttpServer(
+    private val context: Context,
+    private val settings: SettingsStore,
+    private val db: AmorikDb,
+    private val media: AmorikMedia
+) {
+    private val pool = Executors.newCachedThreadPool()
+    private val jobs = ConcurrentHashMap<String, BatchJobState>()
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    var port: Int = 0
+        private set
+
+    fun start(): Int {
+        if (serverSocket != null && port > 0) return port
+        val ss = runCatching {
+            ServerSocket(18765, 64, InetAddress.getByName("127.0.0.1"))
+        }.getOrElse {
+            ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+        }
+        serverSocket = ss
+        port = ss.localPort
+        thread(isDaemon = true, name = "amorik-http") {
+            while (!ss.isClosed) {
+                val sock = runCatching { ss.accept() }.getOrNull() ?: break
+                pool.execute { handleSocket(sock) }
+            }
+        }
+        return port
+    }
+
+    fun stop() {
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+    }
+
+    private fun handleSocket(socket: Socket) {
+        socket.use { s ->
+            runCatching {
+                val inp = s.getInputStream()
+                val out = s.getOutputStream()
+                val req = readHttpRequest(inp) ?: return
+                dispatch(req, out)
+                out.flush()
+            }
+        }
+    }
+
+    private data class HttpReq(
+        val method: String,
+        val path: String,
+        val query: Map<String, String>,
+        val headers: Map<String, String>,
+        val body: ByteArray
+    )
+
+    private fun readHttpRequest(inp: InputStream): HttpReq? {
+        val headerBuf = ByteArrayOutputStream()
+        var matched = 0
+        while (true) {
+            val b = inp.read()
+            if (b < 0) return null
+            headerBuf.write(b)
+            matched = when (matched) {
+                0 -> if (b == '\r'.code) 1 else 0
+                1 -> if (b == '\n'.code) 2 else if (b == '\r'.code) 1 else 0
+                2 -> if (b == '\r'.code) 3 else 0
+                3 -> if (b == '\n'.code) 4 else if (b == '\r'.code) 1 else 0
+                else -> 0
+            }
+            if (matched == 4 || headerBuf.size() > 65536) break
+        }
+        val headerText = headerBuf.toString("UTF-8")
+        val lines = headerText.split("\r\n")
+        if (lines.isEmpty()) return null
+        val reqParts = lines[0].split(" ")
+        if (reqParts.size < 2) return null
+        val method = reqParts[0].uppercase()
+        val rawTarget = reqParts[1]
+        val qIdx = rawTarget.indexOf('?')
+        val path = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
+        val queryStr = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else ""
+        val query = parseQuery(queryStr)
+
+        val headers = mutableMapOf<String, String>()
+        for (i in 1 until lines.size) {
+            val ln = lines[i]
+            val cIdx = ln.indexOf(':')
+            if (cIdx > 0) {
+                headers[ln.substring(0, cIdx).trim().lowercase()] = ln.substring(cIdx + 1).trim()
+            }
+        }
+
+        val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+        val body = if (contentLen > 0 && contentLen <= 40 * 1024 * 1024) {
+            val buf = ByteArray(contentLen)
+            var read = 0
+            while (read < contentLen) {
+                val n = inp.read(buf, read, contentLen - read)
+                if (n <= 0) break
+                read += n
+            }
+            buf
+        } else ByteArray(0)
+
+        return HttpReq(method, path, query, headers, body)
+    }
+
+    private fun parseQuery(q: String): Map<String, String> {
+        if (q.isBlank()) return emptyMap()
+        val map = mutableMapOf<String, String>()
+        for (pair in q.split('&')) {
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
+                val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+                map[k] = v
+            }
+        }
+        return map
+    }
+
+    private fun dispatch(req: HttpReq, out: OutputStream) {
+        if (req.method == "OPTIONS") {
+            sendEmpty(out, 204, "No Content")
+            return
+        }
+        try {
+            val p = req.path
+            when {
+                p == "/" || p == "/index.html" -> serveAsset(out, "frontend/index.html", "text/html; charset=utf-8")
+                p == "/manifest.webmanifest" -> serveAsset(out, "frontend/manifest.webmanifest", "application/json; charset=utf-8")
+                p.startsWith("/static/") -> {
+                    val rel = p.removePrefix("/static/").replace("..", "")
+                    val mime = media.mimeForFile(File(rel))
+                    serveAsset(out, "frontend/$rel", mime)
+                }
+
+                p == "/api/health" -> {
+                    val tracks = db.listTracks(false, "")
+                    var cached = 0
+                    for (i in 0 until tracks.length()) if (tracks.getJSONObject(i).optBoolean("is_cached")) cached++
+                    sendJson(
+                        out, 200,
+                        JSONObject()
+                            .put("ok", true)
+                            .put("app", "AmorikFM")
+                            .put("version", "2.1.0")
+                            .put("ytdlp", true)
+                            .put("ffmpeg", true)
+                            .put("track_count", tracks.length())
+                            .put("cached_count", cached)
+                    )
+                }
+
+                p.startsWith("/api/covers/") -> {
+                    val fname = File(p.removePrefix("/api/covers/")).name
+                    val file = File(settings.coversDir, fname)
+                    if (!file.isFile) sendJson(out, 404, JSONObject().put("error", "Обложка не найдена"))
+                    else sendBytes(out, 200, media.mimeForFile(file), file.readBytes())
+                }
+
+                p == "/api/playlists" && req.method == "GET" -> sendJsonArray(out, 200, db.listPlaylists())
+                p == "/api/playlists" && req.method == "POST" -> {
+                    val body = JSONObject(String(req.body, Charsets.UTF_8))
+                    val name = body.optString("name", "").trim()
+                    if (name.isEmpty()) return sendErr(out, 400, "Укажите название плейлиста")
+                    val pl = db.createPlaylist(name, body.optString("description", ""), body.optString("author", "Вы"))
+                    triggerBgDrivePush()
+                    sendJson(out, 200, pl)
+                }
+
+                p.matches(Regex("^/api/playlists/\\d+$")) -> {
+                    val id = p.substringAfterLast("/").toLong()
+                    when (req.method) {
+                        "GET" -> db.getPlaylist(id)?.let { sendJson(out, 200, it) } ?: sendErr(out, 404, "Плейлист не найден")
+                        "PATCH" -> {
+                            val b = JSONObject(String(req.body, Charsets.UTF_8))
+                            val upd = db.updatePlaylist(
+                                id,
+                                if (b.has("name")) b.optString("name") else null,
+                                if (b.has("description")) b.optString("description") else null,
+                                null
+                            ) ?: return sendErr(out, 404, "Плейлист не найден")
+                            triggerBgDrivePush()
+                            sendJson(out, 200, upd)
+                        }
+                        "DELETE" -> {
+                            if (!db.deletePlaylist(id)) return sendErr(out, 404, "Плейлист не найден")
+                            triggerBgDrivePush()
+                            sendJson(out, 200, JSONObject().put("ok", true))
+                        }
+                        else -> sendErr(out, 405, "Method not allowed")
+                    }
+                }
+
+                p.matches(Regex("^/api/playlists/\\d+/cover$")) && req.method == "POST" -> {
+                    val id = p.split("/")[3].toLong()
+                    val parts = parseMultipart(req)
+                    val filePart = parts.find { it.name == "file" } ?: return sendErr(out, 400, "Файл не передан")
+                    val ext = File(filePart.filename ?: "cover.jpg").extension.lowercase().ifEmpty { "jpg" }
+                    val destName = "pl_${id}_${UUID.randomUUID().toString().take(6)}.$ext"
+                    File(settings.coversDir, destName).writeBytes(filePart.bytes)
+                    val upd = db.updatePlaylist(id, null, null, destName) ?: return sendErr(out, 404, "Плейлист не найден")
+                    sendJson(out, 200, upd)
+                }
+
+                p.matches(Regex("^/api/playlists/\\d+/tracks$")) && req.method == "POST" -> {
+                    val plId = p.split("/")[3].toLong()
+                    if (db.getPlaylist(plId) == null) return sendErr(out, 404, "Плейлист не найден")
+                    val b = JSONObject(String(req.body, Charsets.UTF_8))
+                    if (b.has("track_id") && !b.isNull("track_id")) {
+                        val tid = b.getLong("track_id")
+                        val tr = db.getTrack(tid) ?: return sendErr(out, 404, "Трек не найден")
+                        val added = db.addTrackToPlaylist(plId, tid)
+                        triggerBgDrivePush()
+                        return sendJson(out, 200, JSONObject().put("track", tr).put("added", added))
+                    }
+                    val item = MediaItem(
+                        platform = b.optString("platform", "youtube"),
+                        sourceId = b.optString("source_id", ""),
+                        sourceUrl = if (b.isNull("source_url")) null else b.optString("source_url"),
+                        sourceTitle = b.optString("source_title", b.optString("title")),
+                        uploader = b.optString("artist", ""),
+                        title = b.optString("title", "Трек"),
+                        artist = b.optString("artist", "Исполнитель"),
+                        durationMs = b.optLong("duration_ms", 0L),
+                        thumbnail = if (b.isNull("thumbnail")) null else b.optString("thumbnail"),
+                        spotifyId = if (b.isNull("spotify_id")) null else b.optString("spotify_id")
+                    )
+                    val autoCache = if (b.has("auto_cache") && !b.isNull("auto_cache")) b.getBoolean("auto_cache")
+                    else settings.load().optBoolean("auto_download", false)
+                    val tr = importSingleEntry(item, plId, autoCache)
+                    triggerBgDrivePush()
+                    sendJson(out, 200, JSONObject().put("track", tr).put("added", true))
+                }
+
+                p.matches(Regex("^/api/playlists/\\d+/tracks/\\d+$")) && req.method == "DELETE" -> {
+                    val segs = p.split("/")
+                    db.removeTrackFromPlaylist(segs[3].toLong(), segs[5].toLong())
+                    triggerBgDrivePush()
+                    sendJson(out, 200, JSONObject().put("ok", true))
+                }
+
+                p.matches(Regex("^/api/playlists/\\d+/reorder$")) && req.method == "PUT" -> {
+                    val id = p.split("/")[3].toLong()
+                    val b = JSONObject(String(req.body, Charsets.UTF_8))
+                    val arr = b.getJSONArray("track_ids")
+                    val ids = (0 until arr.length()).map { arr.getLong(it) }
+                    db.reorderPlaylist(id, ids)
+                    sendJson(out, 200, JSONObject().put("ok", true))
+                }
+
+                p.matches(Regex("^/api/playlists/\\d+/cache-all$")) && req.method == "POST" -> {
+                    val plId = p.split("/")[3].toLong()
+                    val pl = db.getPlaylist(plId) ?: return sendErr(out, 404, "Плейлист не найден")
+                    val tracks = pl.optJSONArray("tracks") ?: JSONArray()
+                    val uncached = mutableListOf<Long>()
+                    for (i in 0 until tracks.length()) {
+                        val t = tracks.getJSONObject(i)
+                        if (!t.optBoolean("is_cached")) uncached.add(t.getLong("id"))
+                    }
+                    val jobId = startBatchJob(uncached, pl.optString("name"))
+                    sendJson(out, 200, JSONObject().put("job_id", jobId).put("queued", uncached.size))
+                }
+
+                p.startsWith("/api/jobs/") -> {
+                    val jid = p.removePrefix("/api/jobs/")
+                    val job = jobs[jid] ?: return sendErr(out, 404, "Задача не найдена")
+                    sendJson(out, 200, job.toJson())
+                }
+
+                p == "/api/tracks" && req.method == "GET" -> {
+                    val liked = req.query["liked"] == "true"
+                    val q = req.query["q"] ?: ""
+                    sendJsonArray(out, 200, db.listTracks(liked, q))
+                }
+
+                p == "/api/tracks/upload" && req.method == "POST" -> {
+                    val parts = parseMultipart(req)
+                    val filePart = parts.find { it.name == "file" } ?: return sendErr(out, 400, "Файл не выбран")
+                    val titlePart = parts.find { it.name == "title" }?.bytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+                    val plPart = parts.find { it.name == "playlist_id" }?.bytes?.toString(Charsets.UTF_8)?.trim()?.toLongOrNull()
+                    val origName = filePart.filename ?: "audio.mp3"
+                    val ext = File(origName).extension.lowercase().ifEmpty { "mp3" }
+                    val cleanTitle = titlePart.ifEmpty { File(origName).nameWithoutExtension }
+                    val tr = db.createOrFindTrack(cleanTitle, "Локальный файл", 0L, "local", null, null, origName, null, null, null)
+                    val tid = tr.getLong("id")
+                    val destName = "tr_$tid.$ext"
+                    val destFile = File(settings.audioDir, destName)
+                    destFile.writeBytes(filePart.bytes)
+                    val upd = db.updateTrackMedia(tid, audioFile = destName, audioMime = media.mimeForFile(destFile)) ?: tr
+                    if (plPart != null) db.addTrackToPlaylist(plPart, tid)
+                    triggerBgDrivePush()
+                    sendJson(out, 200, upd)
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+$")) -> {
+                    val id = p.substringAfterLast("/").toLong()
+                    when (req.method) {
+                        "PATCH" -> {
+                            val b = JSONObject(String(req.body, Charsets.UTF_8))
+                            val upd = db.updateTrackMeta(
+                                id,
+                                if (b.has("title")) b.optString("title") else null,
+                                if (b.has("artist")) b.optString("artist") else null
+                            ) ?: return sendErr(out, 404, "Трек не найден")
+                            triggerBgDrivePush()
+                            sendJson(out, 200, upd)
+                        }
+                        "DELETE" -> {
+                            if (!db.deleteTrack(id)) return sendErr(out, 404, "Трек не найден")
+                            triggerBgDrivePush()
+                            sendJson(out, 200, JSONObject().put("ok", true))
+                        }
+                        else -> sendErr(out, 405, "Method not allowed")
+                    }
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/like$")) && req.method == "POST" -> {
+                    val id = p.split("/")[3].toLong()
+                    val b = if (req.body.isNotEmpty()) runCatching { JSONObject(String(req.body, Charsets.UTF_8)) }.getOrNull() else null
+                    val liked = if (b != null && b.has("liked") && !b.isNull("liked")) b.getBoolean("liked") else null
+                    val tr = db.toggleLike(id, liked) ?: return sendErr(out, 404, "Трек не найден")
+                    triggerBgDrivePush()
+                    sendJson(out, 200, tr)
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/play$")) && req.method == "POST" -> {
+                    val id = p.split("/")[3].toLong()
+                    val tr = db.incrementPlayCount(id) ?: return sendErr(out, 404, "Трек не найден")
+                    sendJson(out, 200, tr)
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/cache$")) && req.method == "POST" -> {
+                    val id = p.split("/")[3].toLong()
+                    sendJson(out, 200, media.cacheTrackAudio(id))
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/cache-video$")) && req.method == "POST" -> {
+                    val id = p.split("/")[3].toLong()
+                    sendJson(out, 200, media.cacheTrackVideo(id))
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/source$")) && req.method == "POST" -> {
+                    val id = p.split("/")[3].toLong()
+                    val b = JSONObject(String(req.body, Charsets.UTF_8))
+                    val tr = db.getTrack(id) ?: return sendErr(out, 404, "Трек не найден")
+                    val srcUrl = b.optString("source_url")
+                    val upd = db.updateTrackMedia(
+                        id,
+                        sourceUrl = srcUrl,
+                        sourceId = if (b.isNull("source_id")) null else b.optString("source_id"),
+                        sourceTitle = if (b.isNull("source_title")) null else b.optString("source_title"),
+                        durationMs = b.optLong("duration_ms", 0L),
+                        clearAudio = true,
+                        clearVideo = true
+                    ) ?: tr
+                    val srcPlat = if ("soundcloud.com" in srcUrl.lowercase()) "soundcloud" else "youtube"
+                    db.setTrackSourceType(id, srcPlat)
+                    if (settings.load().optBoolean("auto_download", false)) {
+                        media.cacheTrackAudio(id)
+                    }
+                    triggerBgDrivePush()
+                    sendJson(out, 200, db.getTrack(id) ?: upd)
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/stream$")) -> {
+                    val id = p.split("/")[3].toLong()
+                    val s = settings.load()
+                    val autoDl = s.optBoolean("auto_download", false)
+                    val ds = s.optBoolean("data_saver", false)
+                    streamWithRetry(
+                        out,
+                        req.headers["range"],
+                        resolveFn = { media.resolveTrackAudioStream(id, autoDl, ds) },
+                        invalidateFn = { media.invalidateAudioCache(id, null, ds) }
+                    )
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/video-info$")) -> {
+                    val id = p.split("/")[3].toLong()
+                    val force = req.query["force"] == "true"
+                    val ds = settings.load().optBoolean("data_saver", false)
+                    sendJson(out, 200, media.getTrackVideoInfo(id, force, ds))
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/video$")) -> {
+                    val id = p.split("/")[3].toLong()
+                    streamWithRetry(
+                        out,
+                        req.headers["range"],
+                        resolveFn = { media.resolveTrackVideoStream(id) },
+                        invalidateFn = { media.invalidateVideoCache(id, null) }
+                    )
+                }
+
+                p == "/api/media/search" -> {
+                    val q = req.query["q"] ?: ""
+                    val plat = req.query["platform"] ?: "all"
+                    val page = req.query["page"]?.toIntOrNull() ?: 1
+                    val limit = req.query["limit"]?.toIntOrNull() ?: 10
+                    val list = media.searchMedia(q, plat, page, limit)
+                    val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
+                    sendJson(
+                        out, 200,
+                        JSONObject().put("query", q).put("platform", plat).put("page", page)
+                            .put("has_more", list.size >= limit && page < 6).put("items", arr)
+                    )
+                }
+
+                p == "/api/media/feed" -> {
+                    val cat = req.query["category"] ?: "for_you"
+                    val plat = req.query["platform"] ?: "all"
+                    val page = req.query["page"]?.toIntOrNull() ?: 1
+                    val tracks = db.listTracks(false, "")
+                    val seeds = mutableListOf<String>()
+                    for (i in 0 until minOf(15, tracks.length())) {
+                        val a = tracks.getJSONObject(i).optString("artist", "")
+                        if (a.isNotBlank() && a !in seeds) seeds.add(a)
+                    }
+                    val list = media.discoveryFeed(cat, plat, page, seeds)
+                    val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
+                    sendJson(
+                        out, 200,
+                        JSONObject().put("category", cat).put("platform", plat).put("page", page)
+                            .put("has_more", list.isNotEmpty() && page < 20).put("items", arr)
+                    )
+                }
+
+                p == "/api/media/inspect" && req.method == "POST" -> {
+                    val b = JSONObject(String(req.body, Charsets.UTF_8))
+                    sendJson(out, 200, media.inspectUrl(b.optString("url", "")))
+                }
+
+                p == "/api/media/import-url" && req.method == "POST" -> {
+                    val b = JSONObject(String(req.body, Charsets.UTF_8))
+                    val info = media.inspectUrl(b.optString("url", ""))
+                    var plId = if (b.has("playlist_id") && !b.isNull("playlist_id")) b.getLong("playlist_id") else null
+                    val newName = if (b.has("new_playlist_name") && !b.isNull("new_playlist_name")) b.optString("new_playlist_name") else null
+                    if (plId == null && (info.optString("kind") == "playlist" || !newName.isNullOrBlank())) {
+                        val plTitle = newName?.takeIf { it.isNotBlank() } ?: info.optString("title", "Плейлист")
+                        val covFile = media.downloadCoverImage(if (info.isNull("cover_url")) null else info.optString("cover_url"), "pl_${UUID.randomUUID().toString().take(8)}")
+                        plId = db.createPlaylist(plTitle, "Импорт", info.optString("author", "Импорт"), covFile).getLong("id")
+                    }
+                    val autoCache = if (b.has("auto_cache") && !b.isNull("auto_cache")) b.getBoolean("auto_cache") else settings.load().optBoolean("auto_download", false)
+                    val items = info.optJSONArray("items") ?: JSONArray()
+                    val parsedList = (0 until items.length()).map { i ->
+                        val it = items.getJSONObject(i)
+                        MediaItem(
+                            platform = it.optString("platform", "youtube"),
+                            sourceId = it.optString("source_id", ""),
+                            sourceUrl = if (it.isNull("source_url")) null else it.optString("source_url"),
+                            sourceTitle = it.optString("source_title", it.optString("title")),
+                            uploader = it.optString("uploader", ""),
+                            title = it.optString("title", "Трек"),
+                            artist = it.optString("artist", ""),
+                            durationMs = it.optLong("duration_ms", 0L),
+                            thumbnail = if (it.isNull("thumbnail")) null else it.optString("thumbnail"),
+                            spotifyId = if (it.isNull("spotify_id")) null else it.optString("spotify_id")
+                        )
+                    }
+                    val isSingle = parsedList.size == 1
+                    val imported = importEntriesConcurrent(parsedList, plId, autoCache && isSingle)
+                    var jobId: String? = null
+                    if (autoCache && !isSingle && imported.length() > 0) {
+                        val uncached = (0 until imported.length()).mapNotNull { idx ->
+                            val t = imported.getJSONObject(idx)
+                            if (!t.optBoolean("is_cached")) t.getLong("id") else null
+                        }
+                        if (uncached.isNotEmpty()) jobId = startBatchJob(uncached, info.optString("title", "Импорт"))
+                    }
+                    triggerBgDrivePush()
+                    sendJson(
+                        out, 200,
+                        JSONObject().put("kind", info.optString("kind")).put("playlist_id", plId ?: JSONObject.NULL)
+                            .put("tracks", imported).put("job_id", jobId ?: JSONObject.NULL)
+                    )
+                }
+
+                p == "/api/media/import-text" && req.method == "POST" -> {
+                    val b = JSONObject(String(req.body, Charsets.UTF_8))
+                    val parsed = media.parseImportText(b.optString("text", ""))
+                    if (parsed.isEmpty()) return sendErr(out, 400, "Не найдено строк для импорта")
+                    val plId = if (b.has("playlist_id") && !b.isNull("playlist_id")) b.getLong("playlist_id") else {
+                        db.createPlaylist(b.optString("new_playlist_name", "Импорт списка").ifBlank { "Импорт списка" }, "Импортировано списком", "Импорт").getLong("id")
+                    }
+                    val entries = parsed.map { (artist, title, dur) ->
+                        MediaItem("spotify_import", "", null, title, artist, title, artist.ifEmpty { "Неизвестный исполнитель" }, dur, null)
+                    }
+                    val imported = importEntriesConcurrent(entries, plId, false)
+                    triggerBgDrivePush()
+                    sendJson(out, 200, JSONObject().put("kind", "playlist").put("playlist_id", plId).put("tracks", imported))
+                }
+
+                p == "/api/media/preview" -> {
+                    val url = req.query["url"] ?: return sendErr(out, 400, "Missing url")
+                    val (file, mime) = media.ensurePreviewAudio(url)
+                    streamTarget(out, req.headers["range"], StreamTarget.LocalFile(file, mime))
+                }
+
+                p == "/api/media/stream-external" -> {
+                    val url = req.query["url"] ?: return sendErr(out, 400, "Missing url")
+                    val ds = settings.load().optBoolean("data_saver", false)
+                    streamWithRetry(
+                        out,
+                        req.headers["range"],
+                        resolveFn = { media.resolveExternalAudioStream(url, ds) },
+                        invalidateFn = { media.invalidateAudioCache(null, url, ds) }
+                    )
+                }
+
+                p == "/api/media/video-info-external" -> {
+                    val url = req.query["url"] ?: return sendErr(out, 400, "Missing url")
+                    val force = req.query["force"] == "true"
+                    val ds = settings.load().optBoolean("data_saver", false)
+                    sendJson(out, 200, media.getExternalVideoInfo(url, force, ds))
+                }
+
+                p == "/api/media/video-external" -> {
+                    val url = req.query["url"] ?: return sendErr(out, 400, "Missing url")
+                    streamWithRetry(
+                        out,
+                        req.headers["range"],
+                        resolveFn = { media.resolveExternalVideoStream(url) },
+                        invalidateFn = { media.invalidateVideoCache(null, url) }
+                    )
+                }
+
+                p == "/api/media/cover-proxy" -> {
+                    val url = req.query["url"] ?: return sendErr(out, 400, "Missing url")
+                    val fname = media.downloadCoverImage(url, "ext_${media.sha16(url)}")
+                        ?: return sendErr(out, 404, "Не удалось загрузить обложку")
+                    sendBytes(out, 200, "image/jpeg", File(settings.coversDir, fname).readBytes())
+                }
+
+                p == "/api/profile/export" && req.method == "GET" -> {
+                    val incTheme = req.query["include_theme"] != "false"
+                    val s = settings.load()
+                    val snap = if (incTheme) {
+                        db.exportProfileSnapshot(s.optString("theme", "amorik"), s.optJSONObject("custom_colors"))
+                    } else {
+                        db.exportProfileSnapshot(null, null)
+                    }
+                    val bytes = snap.toString(2).toByteArray(Charsets.UTF_8)
+                    val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Disposition: attachment; filename=\"amorikfm-profile.json\"\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    out.write(hdr.toByteArray(Charsets.US_ASCII))
+                    out.write(bytes)
+                }
+
+                p == "/api/profile/import" && req.method == "POST" -> {
+                    val raw = JSONObject(String(req.body, Charsets.UTF_8))
+                    val mode = raw.optString("mode", "merge").lowercase()
+                    val replace = mode == "replace"
+                    val applyTheme = raw.optBoolean("apply_theme", true)
+                    val snap = raw.optJSONObject("snapshot") ?: raw
+                    var appliedTheme: Any = JSONObject.NULL
+                    if (applyTheme && (snap.has("theme") || snap.has("custom_colors"))) {
+                        val patch = JSONObject()
+                        if (snap.has("theme") && !snap.isNull("theme")) {
+                            val t = snap.optString("theme")
+                            patch.put("theme", t)
+                            appliedTheme = t
+                        }
+                        if (snap.has("custom_colors") && !snap.isNull("custom_colors")) {
+                            patch.put("custom_colors", snap.getJSONObject("custom_colors"))
+                        }
+                        settings.update(patch)
+                    }
+                    val (addedPls, addedTrs) = db.importProfileSnapshot(snap, replace)
+                    sendJson(
+                        out, 200,
+                        JSONObject()
+                            .put("ok", true)
+                            .put("mode", if (replace) "replace" else "merge")
+                            .put("added_playlists", addedPls)
+                            .put("added_tracks", addedTrs)
+                            .put("applied_theme", appliedTheme)
+                    )
+                }
+
+                p == "/api/settings" && req.method == "GET" -> sendJson(out, 200, settings.toPublicJson())
+                p == "/api/settings" && req.method == "PUT" -> {
+                    settings.update(JSONObject(String(req.body, Charsets.UTF_8)))
+                    sendJson(out, 200, settings.toPublicJson())
+                }
+                p == "/api/settings/background" && req.method == "POST" -> {
+                    val parts = parseMultipart(req)
+                    val filePart = parts.find { it.name == "file" } ?: return sendErr(out, 400, "Изображение не выбрано")
+                    val ext = File(filePart.filename ?: "bg.jpg").extension.lowercase().ifEmpty { "jpg" }
+                    val destName = "custom_bg_${UUID.randomUUID().toString().take(6)}.$ext"
+                    File(settings.coversDir, destName).writeBytes(filePart.bytes)
+                    val cur = settings.load()
+                    val old = cur.optString("custom_bg_file", "")
+                    if (old.isNotBlank() && !cur.isNull("custom_bg_file")) File(settings.coversDir, old).delete()
+                    cur.put("custom_bg_file", destName)
+                    settings.save(cur)
+                    sendJson(out, 200, settings.toPublicJson())
+                }
+                p == "/api/settings/background" && req.method == "DELETE" -> {
+                    val cur = settings.load()
+                    val old = cur.optString("custom_bg_file", "")
+                    if (old.isNotBlank() && !cur.isNull("custom_bg_file")) File(settings.coversDir, old).delete()
+                    cur.put("custom_bg_file", JSONObject.NULL)
+                    settings.save(cur)
+                    sendJson(out, 200, settings.toPublicJson())
+                }
+                p == "/api/settings/clear-video-cache" && req.method == "POST" -> {
+                    var removed = 0
+                    settings.videoDir.listFiles()?.forEach { if (it.isFile && it.delete()) removed++ }
+                    db.clearVideoFiles()
+                    sendJson(out, 200, JSONObject().put("ok", true).put("removed", removed))
+                }
+
+                p == "/api/app/update-check" && req.method == "GET" -> {
+                    sendJson(out, 200, checkGithubUpdate())
+                }
+
+                p == "/api/app/update-install" && req.method == "POST" -> {
+                    val body = if (req.body.isNotEmpty()) runCatching { JSONObject(String(req.body, Charsets.UTF_8)) }.getOrNull() else null
+                    val dlUrl = body?.optString("download_url", "")?.takeIf { it.startsWith("http") }
+                        ?: checkGithubUpdate().optString("download_url", "")
+                    if (!dlUrl.startsWith("http")) return sendErr(out, 400, "Ссылка на обновление не найдена")
+                    sendJson(out, 200, installApkUpdate(dlUrl))
+                }
+
+                p == "/api/app/repair-covers" && req.method == "POST" -> {
+                    val fixed = media.repairLegacyCoversIfNeeded()
+                    sendJson(out, 200, JSONObject().put("ok", true).put("repaired", fixed))
+                }
+
+                else -> sendErr(out, 404, "Not found")
+            }
+        } catch (t: Throwable) {
+            sendErr(out, 500, t.message ?: "Внутренняя ошибка")
+        }
+    }
+
+    private fun importEntriesConcurrent(entries: List<MediaItem>, playlistId: Long?, autoCache: Boolean): JSONArray {
+        if (entries.isEmpty()) return JSONArray()
+        val workers = minOf(6, entries.size)
+        val exec = Executors.newFixedThreadPool(workers)
+        val latch = CountDownLatch(entries.size)
+        val resolved = arrayOfNulls<MediaItem>(entries.size)
+        val covBytesMap = ConcurrentHashMap<Int, String>()
+        val ds = settings.load().optBoolean("data_saver", false)
+
+        for (i in entries.indices) {
+            val raw = entries[i]
+            exec.execute {
+                try {
+                    var finalEntry = raw
+                    if (raw.sourceUrl.isNullOrBlank() || raw.platform == "spotify_import") {
+                        val best = media.resolveBestMatch(raw.title, raw.artist, raw.durationMs)
+                        if (best != null && !best.sourceUrl.isNullOrBlank()) {
+                            finalEntry = raw.copy(
+                                platform = best.platform,
+                                sourceId = best.sourceId,
+                                sourceUrl = best.sourceUrl,
+                                sourceTitle = best.sourceTitle,
+                                thumbnail = raw.thumbnail ?: best.thumbnail
+                            )
+                        }
+                    }
+                    val thumbUrl = finalEntry.thumbnail
+                    if (!ds && !thumbUrl.isNullOrBlank()) {
+                        media.downloadCoverHashed(thumbUrl)?.let {
+                            covBytesMap[i] = it
+                        }
+                    }
+                    resolved[i] = finalEntry
+                } catch (_: Throwable) {
+                    resolved[i] = raw
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }
+        latch.await(120, TimeUnit.SECONDS)
+        exec.shutdown()
+
+        val out = JSONArray()
+        for (i in entries.indices) {
+            val entry = resolved[i] ?: entries[i]
+            var tr = db.createOrFindTrack(
+                entry.title, entry.artist, entry.durationMs, entry.platform,
+                entry.sourceUrl, entry.sourceId.ifEmpty { null }, entry.sourceTitle,
+                covBytesMap[i], entry.thumbnail, entry.spotifyId
+            )
+            val tid = tr.getLong("id")
+            if (tr.optString("source_type") == "spotify_import" && entry.platform != "spotify_import" && !entry.sourceUrl.isNullOrBlank()) {
+                db.updateTrackMedia(tid, sourceUrl = entry.sourceUrl, sourceId = entry.sourceId.ifEmpty { null }, sourceTitle = entry.sourceTitle)
+                db.setTrackSourceType(tid, entry.platform)?.let { tr = it }
+            }
+            val curCov = if (tr.isNull("cover_url")) "" else tr.optString("cover_url", "")
+            val needCovReplace = tr.isNull("cover_file") || curCov.contains("/api/covers/tr_")
+            if (covBytesMap[i] != null && needCovReplace) {
+                db.updateTrackCover(tid, covBytesMap[i], entry.thumbnail)?.let { tr = it }
+            }
+            if (playlistId != null) db.addTrackToPlaylist(playlistId, tid)
+            if (autoCache && !tr.optBoolean("is_cached")) tr = media.cacheTrackAudio(tid)
+            out.put(tr)
+        }
+        return out
+    }
+
+    private fun importSingleEntry(entry: MediaItem, playlistId: Long?, autoCache: Boolean): JSONObject {
+        var finalEntry = entry
+        if (entry.sourceUrl.isNullOrBlank() || entry.platform == "spotify_import") {
+            val best = media.resolveBestMatch(entry.title, entry.artist, entry.durationMs)
+            if (best != null && !best.sourceUrl.isNullOrBlank()) {
+                finalEntry = entry.copy(
+                    platform = best.platform,
+                    sourceId = best.sourceId,
+                    sourceUrl = best.sourceUrl,
+                    sourceTitle = best.sourceTitle,
+                    thumbnail = entry.thumbnail ?: best.thumbnail
+                )
+            }
+        }
+        var tr = db.createOrFindTrack(
+            finalEntry.title, finalEntry.artist, finalEntry.durationMs, finalEntry.platform,
+            finalEntry.sourceUrl, finalEntry.sourceId.ifEmpty { null }, finalEntry.sourceTitle,
+            null, finalEntry.thumbnail, finalEntry.spotifyId
+        )
+        val tid = tr.getLong("id")
+        val ds = settings.load().optBoolean("data_saver", false)
+        val curCov = if (tr.isNull("cover_url")) "" else tr.optString("cover_url", "")
+        if (!ds && !finalEntry.thumbnail.isNullOrBlank() && (tr.isNull("cover_file") || curCov.contains("/api/covers/tr_"))) {
+            media.downloadCoverHashed(finalEntry.thumbnail)?.let { cov ->
+                db.updateTrackCover(tid, cov, finalEntry.thumbnail)?.let { tr = it }
+            }
+        }
+        if (playlistId != null) db.addTrackToPlaylist(playlistId, tid)
+        if (autoCache && !tr.optBoolean("is_cached")) tr = media.cacheTrackAudio(tid)
+        return tr
+    }
+
+    private fun startBatchJob(trackIds: List<Long>, label: String): String {
+        val jid = UUID.randomUUID().toString().replace("-", "").take(12)
+        val job = BatchJobState(jid, label, trackIds.size, done = trackIds.isEmpty())
+        jobs[jid] = job
+        if (trackIds.isNotEmpty()) {
+            pool.execute {
+                val workers = minOf(5, trackIds.size)
+                val exec = Executors.newFixedThreadPool(workers)
+                val latch = CountDownLatch(trackIds.size)
+                for (tid in trackIds) {
+                    exec.execute {
+                        try {
+                            db.getTrack(tid)?.let { job.currentTrack = "${it.optString("artist")} — ${it.optString("title")}" }
+                            media.cacheTrackAudio(tid)
+                            synchronized(job) { job.completed++ }
+                        } catch (_: Throwable) {
+                            synchronized(job) { job.failed++ }
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+                }
+                latch.await(30, TimeUnit.MINUTES)
+                exec.shutdown()
+                job.currentTrack = null
+                job.done = true
+            }
+        }
+        return jid
+    }
+
+    private fun triggerBgDrivePush() {}
+
+    private fun streamTarget(out: OutputStream, rangeHeader: String?, target: StreamTarget) {
+        when (target) {
+            is StreamTarget.LocalFile -> {
+                val f = target.file
+                val size = f.length()
+                val range = parseRange(rangeHeader, size)
+                if (range != null) {
+                    val (start, end) = range
+                    val len = (end - start + 1).toInt()
+                    val hdr = buildString {
+                        append("HTTP/1.1 206 Partial Content\r\n")
+                        append("Content-Type: ${target.mime}\r\n")
+                        append("Accept-Ranges: bytes\r\n")
+                        append("Content-Range: bytes $start-$end/$size\r\n")
+                        append("Content-Length: $len\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }
+                    out.write(hdr.toByteArray(Charsets.US_ASCII))
+                    RandomAccessFile(f, "r").use { raf ->
+                        raf.seek(start)
+                        val buf = ByteArray(16384)
+                        var rem = len
+                        while (rem > 0) {
+                            val n = raf.read(buf, 0, minOf(buf.size, rem))
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            rem -= n
+                        }
+                    }
+                } else {
+                    val hdr = buildString {
+                        append("HTTP/1.1 200 OK\r\n")
+                        append("Content-Type: ${target.mime}\r\n")
+                        append("Accept-Ranges: bytes\r\n")
+                        append("Content-Length: $size\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }
+                    out.write(hdr.toByteArray(Charsets.US_ASCII))
+                    f.inputStream().use { inp -> inp.copyTo(out, 16384) }
+                }
+            }
+
+            is StreamTarget.Remote -> {
+                executeRemoteStream(target, rangeHeader).use { resp ->
+                    writeRemoteResponse(resp, target.info.mime, out)
+                }
+            }
+        }
+    }
+
+    private fun streamWithRetry(
+        out: OutputStream,
+        rangeHeader: String?,
+        resolveFn: () -> StreamTarget,
+        invalidateFn: () -> Unit
+    ) {
+        val first = resolveFn()
+        if (first is StreamTarget.LocalFile) {
+            streamTarget(out, rangeHeader, first)
+            return
+        }
+        val t1 = first as StreamTarget.Remote
+        val resp1 = runCatching { executeRemoteStream(t1, rangeHeader) }.getOrNull()
+        if (resp1 == null || resp1.code == 403 || resp1.code == 410 || resp1.code >= 500) {
+            runCatching { resp1?.close() }
+            invalidateFn()
+            val second = resolveFn()
+            if (second is StreamTarget.LocalFile) {
+                streamTarget(out, rangeHeader, second)
+                return
+            }
+            val t2 = second as StreamTarget.Remote
+            executeRemoteStream(t2, rangeHeader).use { resp2 ->
+                writeRemoteResponse(resp2, t2.info.mime, out)
+            }
+            return
+        }
+        resp1.use { r -> writeRemoteResponse(r, t1.info.mime, out) }
+    }
+
+    private fun executeRemoteStream(target: StreamTarget.Remote, rangeHeader: String?): okhttp3.Response {
+        val rb = Request.Builder().url(target.info.url)
+        target.info.headers.forEach { (k, v) -> rb.header(k, v) }
+        if (!rangeHeader.isNullOrBlank()) rb.header("Range", rangeHeader)
+        return OkHttpDownloader.getInstance().client.newCall(rb.build()).execute()
+    }
+
+    private fun writeRemoteResponse(resp: okhttp3.Response, mime: String, out: OutputStream) {
+        val status = if (resp.code == 206) "206 Partial Content" else if (resp.isSuccessful) "200 OK" else "${resp.code} Error"
+        val hdr = buildString {
+            append("HTTP/1.1 $status\r\n")
+            append("Content-Type: $mime\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            resp.header("Content-Length")?.let { append("Content-Length: $it\r\n") }
+            resp.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
+            append("Cache-Control: no-cache\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(hdr.toByteArray(Charsets.US_ASCII))
+        resp.body?.byteStream()?.use { inp -> inp.copyTo(out, 16384) }
+    }
+
+    private fun parseSemver(raw: String): Triple<Int, Int, Int> {
+        val clean = raw.trim().removePrefix("v").substringBefore("-").substringBefore("+")
+        val parts = clean.split(".").mapNotNull { it.toIntOrNull() }
+        return Triple(parts.getOrElse(0) { 0 }, parts.getOrElse(1) { 0 }, parts.getOrElse(2) { 0 })
+    }
+
+    private fun isNewerSemver(latest: String, current: String): Boolean {
+        val a = parseSemver(latest)
+        val b = parseSemver(current)
+        if (a.first != b.first) return a.first > b.first
+        if (a.second != b.second) return a.second > b.second
+        return a.third > b.third
+    }
+
+    private fun checkGithubUpdate(): JSONObject {
+        val curVer = "2.1.0"
+        val client = OkHttpDownloader.getInstance().client
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/playaemor/AmorikFM/releases/latest")
+                .header("User-Agent", "AmorikFM/$curVer")
+                .header("Accept", "application/vnd.github+json")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string() ?: "{}"
+                    val valObj = JSONObject(body)
+                    val latest = valObj.optString("tag_name", curVer).removePrefix("v")
+                    var dlUrl: String? = null
+                    val assets = valObj.optJSONArray("assets") ?: JSONArray()
+                    for (i in 0 until assets.length()) {
+                        val a = assets.getJSONObject(i)
+                        if (a.optString("name").equals("AmorikFM.apk", ignoreCase = true)) {
+                            dlUrl = a.optString("browser_download_url").takeIf { it.startsWith("http") }
+                            break
+                        }
+                    }
+                    return JSONObject()
+                        .put("app_version", curVer)
+                        .put("latest_version", latest)
+                        .put("has_update", isNewerSemver(latest, curVer))
+                        .put("download_url", dlUrl ?: JSONObject.NULL)
+                        .put("release_url", valObj.optString("html_url", "https://github.com/playaemor/AmorikFM/releases"))
+                        .put("notes", valObj.optString("body", ""))
+                        .put("can_auto_install", dlUrl != null)
+                }
+            }
+        }
+
+        val verReq = Request.Builder()
+            .url("https://raw.githubusercontent.com/playaemor/AmorikFM/main/version.json")
+            .header("User-Agent", "AmorikFM/$curVer")
+            .build()
+        client.newCall(verReq).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("GitHub вернул HTTP ${resp.code}")
+            val valObj = JSONObject(resp.body?.string() ?: "{}")
+            val latest = valObj.optString("version", curVer).removePrefix("v")
+            val dlUrl = valObj.optString("android_apk_url", "").takeIf { it.startsWith("http") }
+            return JSONObject()
+                .put("app_version", curVer)
+                .put("latest_version", latest)
+                .put("has_update", isNewerSemver(latest, curVer))
+                .put("download_url", dlUrl ?: JSONObject.NULL)
+                .put("release_url", valObj.optString("release_url", "https://github.com/playaemor/AmorikFM/releases"))
+                .put("notes", valObj.optString("notes", ""))
+                .put("can_auto_install", dlUrl != null)
+        }
+    }
+
+    private fun installApkUpdate(downloadUrl: String): JSONObject {
+        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val apkOut = File(updatesDir, "AmorikFM_update.apk")
+        val tmpOut = File(updatesDir, "AmorikFM_update.apk.part")
+        tmpOut.delete()
+        val dlClient = OkHttpDownloader.getInstance().client.newBuilder()
+            .readTimeout(180, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.0").build()
+        dlClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Ошибка скачивания APK (HTTP ${resp.code})")
+            resp.body?.byteStream()?.use { inp ->
+                tmpOut.outputStream().buffered(65536).use { fout -> inp.copyTo(fout) }
+            } ?: throw IllegalStateException("Пустой APK")
+        }
+        if (tmpOut.length() < 500_000L) {
+            tmpOut.delete()
+            throw IllegalStateException("Скачанный APK повреждён")
+        }
+        apkOut.delete()
+        if (!tmpOut.renameTo(apkOut)) {
+            tmpOut.copyTo(apkOut, overwrite = true)
+            tmpOut.delete()
+        }
+        val handler = AmorikApplication.apkInstallHandler
+            ?: throw IllegalStateException("Откройте приложение на экране и повторите установку")
+        handler.invoke(apkOut)
+        return JSONObject().put("ok", true).put("android_installer", true)
+    }
+
+    private fun parseRange(hdr: String?, total: Long): Pair<Long, Long>? {
+        if (hdr.isNullOrBlank() || total <= 0) return null
+        val m = Regex("bytes=(\\d*)-(\\d*)").find(hdr) ?: return null
+        val sStr = m.groupValues[1]
+        val eStr = m.groupValues[2]
+        val start = sStr.toLongOrNull() ?: return null
+        val end = eStr.toLongOrNull()?.coerceAtMost(total - 1) ?: minOf(total - 1, start + 1024 * 1024 - 1)
+        return if (start <= end && start < total) start to end else null
+    }
+
+    private data class MultipartField(val name: String, val filename: String?, val bytes: ByteArray)
+
+    private fun parseMultipart(req: HttpReq): List<MultipartField> {
+        val ct = req.headers["content-type"] ?: return emptyList()
+        val bMatch = Regex("boundary=([^;\\s\"]+)").find(ct) ?: return emptyList()
+        val boundaryBytes = ("--" + bMatch.groupValues[1]).toByteArray(Charsets.ISO_8859_1)
+        val out = mutableListOf<MultipartField>()
+        val data = req.body
+        var pos = indexOfBytes(data, boundaryBytes, 0)
+        while (pos >= 0) {
+            pos += boundaryBytes.size
+            if (pos + 2 <= data.size && data[pos] == '-'.code.toByte() && data[pos + 1] == '-'.code.toByte()) break
+            if (pos + 2 <= data.size && data[pos] == '\r'.code.toByte()) pos += 2
+            val headerEnd = indexOfBytes(data, "\r\n\r\n".toByteArray(), pos)
+            if (headerEnd < 0) break
+            val headerTxt = String(data, pos, headerEnd - pos, Charsets.UTF_8)
+            val bodyStart = headerEnd + 4
+            val nextBoundary = indexOfBytes(data, boundaryBytes, bodyStart)
+            if (nextBoundary < 0) break
+            var bodyEnd = nextBoundary
+            if (bodyEnd >= 2 && data[bodyEnd - 2] == '\r'.code.toByte() && data[bodyEnd - 1] == '\n'.code.toByte()) {
+                bodyEnd -= 2
+            }
+            val name = Regex("name=\"([^\"]+)\"").find(headerTxt)?.groupValues?.get(1) ?: ""
+            val fname = Regex("filename=\"([^\"]+)\"").find(headerTxt)?.groupValues?.get(1)
+            out.add(MultipartField(name, fname, data.copyOfRange(bodyStart, bodyEnd)))
+            pos = nextBoundary
+        }
+        return out
+    }
+
+    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray, from: Int): Int {
+        outer@ for (i in from..(haystack.size - needle.size)) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return i
+        }
+        return -1
+    }
+
+    private fun serveAsset(out: OutputStream, path: String, mime: String) {
+        val bytes = runCatching { context.assets.open(path).use { it.readBytes() } }.getOrNull()
+        if (bytes == null) sendErr(out, 404, "Asset not found")
+        else sendBytes(out, 200, mime, bytes)
+    }
+
+    private fun sendJson(out: OutputStream, code: Int, obj: JSONObject) =
+        sendBytes(out, code, "application/json; charset=utf-8", obj.toString().toByteArray(Charsets.UTF_8))
+
+    private fun sendJsonArray(out: OutputStream, code: Int, arr: JSONArray) =
+        sendBytes(out, code, "application/json; charset=utf-8", arr.toString().toByteArray(Charsets.UTF_8))
+
+    private fun sendErr(out: OutputStream, code: Int, msg: String) =
+        sendJson(out, code, JSONObject().put("error", msg))
+
+    private fun sendHtml(out: OutputStream, code: Int, html: String) =
+        sendBytes(out, code, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+
+    private fun sendEmpty(out: OutputStream, code: Int, reason: String) {
+        out.write("HTTP/1.1 $code $reason\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+    }
+
+    private fun sendBytes(out: OutputStream, code: Int, mime: String, bytes: ByteArray) {
+        val hdr = "HTTP/1.1 $code OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        out.write(hdr.toByteArray(Charsets.US_ASCII))
+        out.write(bytes)
+    }
+}

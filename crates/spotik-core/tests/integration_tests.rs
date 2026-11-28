@@ -1,0 +1,298 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use serde_json::{json, Value};
+use spotik_core::config::AppPaths;
+use spotik_core::media::{classify_url, parse_import_text, score_candidate, MediaEntry};
+use spotik_core::{build_router, AppState};
+use std::fs;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+fn setup_isolated_app() -> (TempDir, axum::Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let paths = AppPaths::from_data_dir(root);
+    paths.ensure_dirs().unwrap();
+
+    let seed = json!({
+        "playlist": {
+            "spotify_id": "pl_test_1",
+            "name": "Тест AmorikFM",
+            "author": "Tester",
+            "cover_file": null
+        },
+        "tracks": [
+            {
+                "spotify_id": "sp_t1",
+                "spotify_uri": "spotify:track:sp_t1",
+                "title": "Demo Track",
+                "artist": "Demo Artist",
+                "duration_ms": 140000,
+                "is_explicit": false,
+                "cover_file": null
+            }
+        ]
+    });
+    fs::write(&paths.seed_path, serde_json::to_string(&seed).unwrap()).unwrap();
+    let state = AppState::init(paths).unwrap();
+    let router = build_router(state);
+    (dir, router)
+}
+
+#[tokio::test]
+async fn test_health_settings_and_data_saver() {
+    let (_dir, app) = setup_isolated_app();
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let health: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["app"], "AmorikFM");
+    assert_eq!(health["track_count"], 1);
+
+    // Enable data_saver + auto_download + custom theme colors
+    let upd = app
+        .clone()
+        .oneshot(
+            Request::put("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "data_saver": true,
+                        "auto_download": false,
+                        "perf_mode": true,
+                        "theme": "custom",
+                        "custom_colors": {
+                            "accent": "#ff00aa",
+                            "bg_base": "#111111",
+                            "bg_elevated": "#1d1d1d",
+                            "text_primary": "#ffffff"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd.status(), StatusCode::OK);
+    let upd_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(upd.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(upd_json["data_saver"], true);
+    assert_eq!(upd_json["perf_mode"], true);
+    assert_eq!(upd_json["custom_colors"]["accent"], "#ff00aa");
+
+    // In data_saver mode, uncached video-info must return video_url = null immediately
+    let vinfo = app
+        .clone()
+        .oneshot(
+            Request::get("/api/tracks/1/video-info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vinfo.status(), StatusCode::OK);
+    let vjson: Value =
+        serde_json::from_slice(&axum::body::to_bytes(vinfo.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(vjson["has_video"], false);
+    assert!(vjson["video_url"].is_null());
+}
+
+#[tokio::test]
+async fn test_profile_json_export_and_import() {
+    let (_dir_src, app_src) = setup_isolated_app();
+
+    // Update theme on source device
+    let _ = app_src
+        .clone()
+        .oneshot(
+            Request::put("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "theme": "violet" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Export portable profile JSON
+    let export_resp = app_src
+        .clone()
+        .oneshot(
+            Request::get("/api/profile/export?include_theme=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let export_bytes = axum::body::to_bytes(export_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let exported: Value = serde_json::from_slice(&export_bytes).unwrap();
+    assert_eq!(exported["app"], "AmorikFM");
+    assert_eq!(exported["theme"], "violet");
+    assert_eq!(exported["playlists"][0]["tracks"][0]["title"], "Demo Track");
+
+    // Clean empty destination instance (no seed)
+    let dir_dst = tempfile::tempdir().unwrap();
+    let paths_dst = AppPaths::from_data_dir(dir_dst.path().to_path_buf());
+    paths_dst.ensure_dirs().unwrap();
+    let state_dst = AppState::init(paths_dst).unwrap();
+    let app_dst = build_router(state_dst);
+
+    let import_resp = app_dst
+        .clone()
+        .oneshot(
+            Request::post("/api/profile/import")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "mode": "merge",
+                        "apply_theme": true,
+                        "snapshot": exported
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let import_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(import_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(import_json["ok"], true);
+    assert_eq!(import_json["added_playlists"], 1);
+    assert_eq!(import_json["added_tracks"], 1);
+    assert_eq!(import_json["applied_theme"], "violet");
+
+    let pls_resp = app_dst
+        .clone()
+        .oneshot(Request::get("/api/playlists").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let pls: Vec<Value> = serde_json::from_slice(
+        &axum::body::to_bytes(pls_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pls.len(), 1);
+    assert_eq!(pls[0]["name"], "Тест AmorikFM");
+}
+
+#[test]
+fn test_url_classification_csv_and_scoring() {
+    assert_eq!(classify_url("https://www.youtube.com/watch?v=KwOdIVN-BYE"), "youtube_track");
+    assert_eq!(classify_url("https://www.youtube.com/playlist?list=PL123"), "youtube_playlist");
+    assert_eq!(classify_url("https://soundcloud.com/artist/track"), "soundcloud_track");
+    assert_eq!(classify_url("https://soundcloud.com/artist/sets/mix"), "soundcloud_playlist");
+    assert_eq!(
+        classify_url("https://open.spotify.com/playlist/60pWw6GJlAAw3TfiJmUA7B"),
+        "spotify_playlist"
+    );
+
+    let csv = "Track Name,Artist Name(s),Duration (ms)\n\"in the sea\",\"kensuke ushio\",66250\n\"Втюрилась\",\"Дора\",124000\n";
+    let parsed_csv = parse_import_text(csv);
+    assert_eq!(parsed_csv.len(), 2);
+    assert_eq!(parsed_csv[0], ("kensuke ushio".to_string(), "in the sea".to_string(), 66250));
+
+    let good = MediaEntry {
+        platform: "youtube".to_string(),
+        source_id: "1".to_string(),
+        source_url: None,
+        source_title: "in the sea".to_string(),
+        uploader: "kensuke ushio - Topic".to_string(),
+        title: "in the sea".to_string(),
+        artist: "kensuke ushio".to_string(),
+        duration_ms: 67000,
+        thumbnail: None,
+        spotify_id: None,
+        view_count: 100,
+        description: "Provided to YouTube".to_string(),
+    };
+    let bad = MediaEntry {
+        source_title: "in the sea (slowed + reverb 1 hour)".to_string(),
+        uploader: "Random".to_string(),
+        duration_ms: 3600000,
+        description: String::new(),
+        ..good.clone()
+    };
+    assert!(score_candidate("kensuke ushio", "in the sea", 66250, &good) > score_candidate("kensuke ushio", "in the sea", 66250, &bad));
+}
+
+#[tokio::test]
+async fn test_legacy_settings_compatibility_and_cover_repair_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().unwrap();
+
+    // Simulate legacy v2.0 settings.json lacking newer fields (minimize_to_tray, cover_repair_v21)
+    let legacy_settings = json!({
+        "theme": "amber",
+        "auto_download": true,
+        "data_saver": false
+    });
+    fs::write(&paths.settings_path, serde_json::to_string(&legacy_settings).unwrap()).unwrap();
+
+    let state = AppState::init(paths.clone()).unwrap();
+    {
+        let s = state.settings.read().await;
+        assert_eq!(s.theme, "amber");
+        assert!(s.auto_download);
+        assert!(s.minimize_to_tray);
+        assert!(!s.cover_repair_v21);
+    }
+
+    // Simulate legacy track with tr_1.jpg and verify non-destructive update_track_cover preserves metadata
+    let pl = state
+        .db
+        .create_playlist("Старый плейлист".into(), "".into(), "User".into(), None)
+        .await
+        .unwrap();
+    let tr = state
+        .db
+        .create_or_find_track(
+            "Track A".into(),
+            "Artist A".into(),
+            120000,
+            "youtube".into(),
+            Some("https://www.youtube.com/watch?v=test".into()),
+            Some("test".into()),
+            None,
+            Some("tr_1.jpg".into()),
+            Some("https://example.com/old.jpg".into()),
+            None,
+            None,
+            Some("sp_legacy_1".into()),
+        )
+        .await
+        .unwrap();
+    state.db.add_track_to_playlist(pl.id, tr.id).await.unwrap();
+
+    fs::write(paths.covers_dir.join("cov_abcdef0123456789.jpg"), b"fakejpeg").unwrap();
+    let updated = state
+        .db
+        .update_track_cover(
+            tr.id,
+            Some("cov_abcdef0123456789.jpg".into()),
+            Some("https://example.com/new.jpg".into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.cover_url.as_deref(), Some("/api/covers/cov_abcdef0123456789.jpg"));
+    assert_eq!(updated.title, "Track A");
+    assert_eq!(updated.spotify_id.as_deref(), Some("sp_legacy_1"));
+}

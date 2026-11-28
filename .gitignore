@@ -1,0 +1,31 @@
+# Build outputs
+/target/
+**/target/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+*.iml
+
+# Bundled binaries & installers (published via GitHub Releases)
+AmorikFM.exe
+AmorikFMServer.exe
+AmorikFM_Setup.exe
+AmorikFM.apk
+/bin/*.exe
+/bin/*.dll
+
+# User runtime data & caches
+/data/*
+!/data/.gitkeep
+**/android/app/src/main/assets/frontend/
+**/android/app/src/main/assets/seed/
+
+# Misc & temp
+.pytest_cache/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+мой_плейлист_*.json
