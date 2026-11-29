@@ -97,6 +97,9 @@ class AmorikMedia(
     fun classifyUrl(rawUrl: String): String {
         val u = rawUrl.trim().lowercase()
         if (!u.startsWith("http://") && !u.startsWith("https://")) return "unknown"
+        if ("music.apple.com" in u || "itunes.apple.com" in u) {
+            if ("/album/" in u || "i=" in u || "itunes.apple.com" in u) return "apple_album"
+        }
         if ("open.spotify.com" in u) {
             return if ("/playlist/" in u || "/album/" in u || "/artist/" in u) "spotify_playlist" else "spotify_track"
         }
@@ -223,32 +226,236 @@ class AmorikMedia(
     }
 
     fun discoveryFeed(category: String, platform: String, page: Int, seeds: List<String>): List<MediaItem> {
+        val pIdx = (page - 1).coerceAtLeast(0)
         val queries = when (category) {
             "trends" -> listOf("top music hits 2026 official", "trending tracks electronic pop", "новинки музыки 2026")
-            "rus" -> listOf("русский рок инди хиты", "новая русская музыка", "русский поп реп")
-            "indie" -> listOf("indie rock alternative dream pop", "инди музыка", "bedroom pop indie")
-            "phonk" -> listOf("phonk drift electronic synthwave", "hardwave dark club music", "фонк электроника")
-            "anime" -> listOf("anime opening ost rock jpop", "attack on titan chainsw man ost", "jrock anime op")
+            "new_releases" -> listOf("new music release 2026 official", "fresh hits 2026 official audio", "новинки музыки 2026 официальный звук")
+            "rus" -> listOf("новая русская музыка 2026", "русский рок инди хиты", "русский поп реп")
+            "rus_rap" -> listOf("русский рэп новинки 2026", "русский хип хоп official audio", "miyagi скриптoнит atl")
+            "hiphop" -> listOf("hip hop trap hits official audio", "rap beats melodic rap 2026", "boom bap chill rap")
+            "rock" -> listOf("alternative rock hits official", "modern rock band official audio", "русский рок классика новинки")
+            "metal" -> listOf("metalcore melodic metal official", "heavy metal nu metal hits", "symphonic metal official audio")
+            "indie" -> listOf("indie rock alternative dream pop", "sadsvit молчат дома инди", "bedroom pop indie")
+            "pop" -> listOf("pop hits 2026 official audio", "synth pop dance pop hits", "инди поп хиты")
+            "electronic" -> listOf("electronic edm future bass official", "melodic techno deep house", "drum and bass liquid")
+            "phonk" -> listOf("phonk drift electronic synthwave", "hardwave dark club music", "brazilian phonk wave")
+            "rnb" -> listOf("rnb soul vibes official audio", "neo soul smooth rnb", "alternative rnb 2026")
+            "jazz" -> listOf("modern jazz nu jazz funk", "smooth saxophone jazz instrumental", "acid jazz soul groove")
+            "anime" -> listOf("anime opening ost rock jpop", "video game soundtrack epic ost", "jrock anime op")
             "lofi" -> listOf("lofi hip hop chill beats", "ambient chillwave study beats")
             else -> {
                 if (seeds.isNotEmpty()) {
-                    val idx = ((page - 1).coerceAtLeast(0)) % seeds.size
-                    val artist = seeds[idx]
-                    listOf("$artist official audio", "similar artists to $artist mix")
+                    val artist = seeds[pIdx % seeds.size]
+                    listOf("$artist official audio", "similar artists to $artist mix", "$artist best songs")
                 } else {
                     listOf("top music 2026 official", "electronic indie hits")
                 }
             }
         }
-        val q = queries[((page - 1).coerceAtLeast(0)) % queries.size]
+        val q = queries[pIdx % queries.size]
         val list = searchMedia(q, platform, ((page - 1) / queries.size) + 1, 12)
-        return list
+        return list.filter { !it.isLive }
+    }
+
+    fun searchAlbums(query: String, page: Int, limit: Int): JSONArray {
+        val clean = query.trim()
+        if (clean.isEmpty()) return JSONArray()
+        val p = page.coerceAtLeast(1)
+        val lim = limit.coerceIn(4, 24)
+        val enc = URLEncoder.encode(clean, "UTF-8")
+        val yaUrl = "https://api.music.yandex.net/search?text=$enc&type=album&page=${p - 1}&pageSize=$lim"
+        val itUrl = "https://itunes.apple.com/search?term=$enc&entity=album&limit=$lim&offset=${(p - 1) * lim}&country=RU"
+
+        val merged = JSONArray()
+        val seen = HashSet<String>()
+        var yaRoot: JSONObject? = null
+        var itRoot: JSONObject? = null
+        val latch = CountDownLatch(2)
+        val exec = Executors.newFixedThreadPool(2)
+        exec.execute {
+            try { yaRoot = runCatching { fetchYandexJson(yaUrl) }.getOrNull() } finally { latch.countDown() }
+        }
+        exec.execute {
+            try {
+                itRoot = runCatching {
+                    val req = Request.Builder().url(itUrl).header("User-Agent", "AmorikFM/2.2.0").build()
+                    http.newCall(req).execute().use { r -> if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null }
+                }.getOrNull()
+            } finally { latch.countDown() }
+        }
+        latch.await(15, TimeUnit.SECONDS)
+        exec.shutdown()
+
+        val yaArr = yaRoot?.optJSONObject("result")?.optJSONObject("albums")?.optJSONArray("results")
+        if (yaArr != null) {
+            for (i in 0 until yaArr.length()) {
+                val a = yaArr.optJSONObject(i) ?: continue
+                val id = a.optString("id", "").ifBlank { a.optLong("id", 0L).takeIf { it > 0 }?.toString() ?: continue }
+                val title = a.optString("title", "").trim().ifEmpty { continue }
+                val artist = a.optJSONArray("artists")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optString("name")?.trim()?.takeIf { n -> n.isNotEmpty() } }.joinToString(", ")
+                }?.ifEmpty { null } ?: "Неизвестный исполнитель"
+                val year = a.optInt("year", 0).takeIf { it > 1900 }?.toString()
+                val cov = yandexCoverUrl(a.optString("coverUri", "").ifBlank { a.optString("ogImage", "") }, "600x600")
+                val trackCount = a.optInt("trackCount", 0)
+                val k = "${artist.lowercase()}|${title.lowercase()}"
+                if (seen.add(k)) {
+                    merged.put(
+                        JSONObject()
+                            .put("id", id)
+                            .put("platform", "yandex")
+                            .put("title", title)
+                            .put("artist", artist)
+                            .put("year", year ?: JSONObject.NULL)
+                            .put("track_count", trackCount)
+                            .put("cover_url", cov ?: JSONObject.NULL)
+                            .put("url", "https://music.yandex.ru/album/$id")
+                    )
+                }
+            }
+        }
+
+        val itArr = itRoot?.optJSONArray("results")
+        if (itArr != null) {
+            for (i in 0 until itArr.length()) {
+                val a = itArr.optJSONObject(i) ?: continue
+                val cid = a.optLong("collectionId", 0L).takeIf { it > 0 }?.toString() ?: continue
+                val title = a.optString("collectionName", "").trim().ifEmpty { continue }
+                val artist = a.optString("artistName", "").trim().ifEmpty { continue }
+                val year = a.optString("releaseDate", "").take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
+                val cov = a.optString("artworkUrl100", "").takeIf { it.startsWith("http") }?.replace("100x100bb", "600x600bb")
+                val trackCount = a.optInt("trackCount", 0)
+                val url = a.optString("collectionViewUrl", "").ifBlank { "https://music.apple.com/album/$cid" }
+                val k = "${artist.lowercase()}|${title.lowercase()}"
+                if (seen.add(k)) {
+                    merged.put(
+                        JSONObject()
+                            .put("id", cid)
+                            .put("platform", "apple")
+                            .put("title", title)
+                            .put("artist", artist)
+                            .put("year", year ?: JSONObject.NULL)
+                            .put("track_count", trackCount)
+                            .put("cover_url", cov ?: JSONObject.NULL)
+                            .put("url", url)
+                    )
+                }
+            }
+        }
+        return merged
+    }
+
+    private fun inspectAppleAlbum(rawUrl: String): JSONObject {
+        val m = Regex("""(?:/id|\bid=|/album/(?:[^/]+/)?)(\d{5,15})""").find(rawUrl)
+            ?: throw IllegalArgumentException("Не найден ID альбома Apple Music")
+        val albumId = m.groupValues[1]
+        var root: JSONObject? = null
+        for (country in listOf("RU", "US")) {
+            val apiUrl = "https://itunes.apple.com/lookup?id=$albumId&entity=song&country=$country&limit=200"
+            val req = Request.Builder().url(apiUrl).header("User-Agent", "AmorikFM/2.2.0").build()
+            val candidate = runCatching {
+                http.newCall(req).execute().use { r -> if (r.isSuccessful) JSONObject(r.body?.string() ?: "{}") else null }
+            }.getOrNull()
+            if ((candidate?.optJSONArray("results")?.length() ?: 0) > 1) {
+                root = candidate
+                break
+            }
+        }
+        val resArr = root?.optJSONArray("results") ?: throw IllegalStateException("Альбом не найден в каталоге")
+        var albumTitle = "Альбом"
+        var albumArtist = "Исполнитель"
+        var coverUrl: String? = null
+        var releaseYear: String? = null
+        val items = JSONArray()
+        for (i in 0 until resArr.length()) {
+            val r = resArr.optJSONObject(i) ?: continue
+            when (r.optString("wrapperType")) {
+                "collection" -> {
+                    albumTitle = r.optString("collectionName", albumTitle).ifBlank { albumTitle }
+                    albumArtist = r.optString("artistName", albumArtist).ifBlank { albumArtist }
+                    coverUrl = r.optString("artworkUrl100", "").takeIf { it.startsWith("http") }?.replace("100x100bb", "600x600bb")
+                    releaseYear = r.optString("releaseDate", "").take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
+                }
+                "track" -> {
+                    val title = r.optString("trackName", "").trim().ifEmpty { continue }
+                    val artist = r.optString("artistName", albumArtist).trim().ifEmpty { albumArtist }
+                    val dur = r.optLong("trackTimeMillis", 0L)
+                    val thumb = r.optString("artworkUrl100", "").takeIf { it.startsWith("http") }?.replace("100x100bb", "600x600bb") ?: coverUrl
+                    val tid = r.optLong("trackId", 0L).takeIf { it > 0 }?.toString() ?: ""
+                    items.put(
+                        MediaItem(
+                            platform = "spotify_import",
+                            sourceId = tid,
+                            sourceUrl = null,
+                            sourceTitle = title,
+                            uploader = artist,
+                            title = title,
+                            artist = artist,
+                            durationMs = dur,
+                            thumbnail = thumb
+                        ).toJson()
+                    )
+                }
+            }
+        }
+        if (items.length() == 0) throw IllegalStateException("В альбоме нет доступных треков")
+        return JSONObject()
+            .put("kind", "album")
+            .put("platform", "apple")
+            .put("title", albumTitle)
+            .put("author", albumArtist)
+            .put("release_year", releaseYear ?: JSONObject.NULL)
+            .put("cover_url", coverUrl ?: JSONObject.NULL)
+            .put("items", items)
+    }
+
+    fun playlistRecommendations(
+        seeds: List<Pair<String, String>>,
+        existingKeys: Set<String>,
+        existingUrls: Set<String>,
+        offset: Int,
+        limit: Int
+    ): JSONArray {
+        val artists = mutableListOf<String>()
+        val seenArt = HashSet<String>()
+        for ((art, _) in seeds) {
+            val clean = art.trim()
+            if (clean.isNotEmpty() && clean != "Неизвестный исполнитель" && seenArt.add(clean.lowercase())) {
+                artists.add(clean)
+            }
+        }
+        val queries = if (artists.isNotEmpty()) {
+            val n = artists.size
+            val q1 = "${artists[offset % n]} official audio"
+            if (n > 1) listOf(q1, "${artists[(offset + 1) % n]} mix music") else listOf(q1)
+        } else {
+            listOf("top trending music hits official")
+        }
+        val merged = mutableListOf<MediaItem>()
+        for (q in queries) {
+            runCatching { merged.addAll(searchMedia(q, "all", (offset / 3) + 1, 8)) }
+        }
+        val out = JSONArray()
+        val seen = HashSet<String>()
+        for (item in merged) {
+            if (item.isLive) continue
+            val tk = "${item.artist.trim().lowercase()}|${item.title.trim().lowercase()}"
+            if (tk in existingKeys) continue
+            if (!item.sourceUrl.isNullOrBlank() && item.sourceUrl in existingUrls) continue
+            val uniq = "${item.platform}:${item.sourceId}"
+            if (seen.add(uniq)) {
+                out.put(item.toJson())
+                if (out.length() >= limit) break
+            }
+        }
+        return out
     }
 
     fun inspectUrl(rawUrl: String): JSONObject {
         val clean = rawUrl.trim()
         val kind = classifyUrl(clean)
         return when (kind) {
+            "apple_album" -> inspectAppleAlbum(clean)
             "spotify_playlist", "spotify_track" -> scrapeSpotifyUrl(clean, kind == "spotify_playlist")
             "yandex_playlist", "yandex_track", "yandex_album", "yandex_artist" -> inspectYandexUrl(clean, kind)
             "youtube_playlist", "soundcloud_playlist", "bandcamp_playlist" -> {
@@ -285,8 +492,9 @@ class AmorikMedia(
             if (!infoPage.hasNextPage() || items.length() >= 25000) break
             infoPage = pl.getPage(infoPage.nextPage)
         }
+        val isYtAlbum = "youtube.com" in clean.lowercase() && "olak5uy_" in clean.lowercase()
         return JSONObject()
-            .put("kind", "playlist")
+            .put("kind", if (isYtAlbum) "album" else "playlist")
             .put("platform", plat)
             .put("title", pl.name ?: "Плейлист")
             .put("author", runCatching { pl.uploaderName }.getOrNull() ?: "Импорт")
@@ -429,7 +637,7 @@ class AmorikMedia(
             .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.15").build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.2.0").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
@@ -531,11 +739,15 @@ class AmorikMedia(
             throw IllegalStateException("Spotify не вернул список треков — проверьте доступность или вставьте список вручную")
         }
 
+        val isSpAlbum = isPlaylist && "/album/" in url.lowercase()
+        val spYear = entity.optJSONObject("releaseDate")?.optString("isoString", "")?.take(4)
+            ?.takeIf { it.length == 4 && it.all(Char::isDigit) }
         return JSONObject()
-            .put("kind", if (isPlaylist) "playlist" else "track")
+            .put("kind", if (isSpAlbum) "album" else if (isPlaylist) "playlist" else "track")
             .put("platform", "spotify")
             .put("title", plTitle)
             .put("author", entity.optString("subtitle", "Spotify"))
+            .put("release_year", spYear ?: JSONObject.NULL)
             .put("cover_url", cover ?: JSONObject.NULL)
             .put("items", items)
     }
@@ -561,7 +773,7 @@ class AmorikMedia(
         val req = Request.Builder()
             .url("https://api-partner.spotify.com/pathfinder/v2/query")
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", "AmorikFM/2.1.15")
+            .header("User-Agent", "AmorikFM/2.2.0")
             .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val pfClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
@@ -729,7 +941,7 @@ class AmorikMedia(
     }
 
     private fun fetchYandexJson(url: String): JSONObject {
-        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.15").header("Accept", "application/json").build()
+        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.2.0").header("Accept", "application/json").build()
         val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
         ymClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -751,7 +963,7 @@ class AmorikMedia(
                 try {
                     val body = FormBody.Builder().add("track-ids", chunk.joinToString(",")).build()
                     val req = Request.Builder().url("https://api.music.yandex.net/tracks")
-                        .header("User-Agent", "AmorikFM/2.1.15").post(body).build()
+                        .header("User-Agent", "AmorikFM/2.2.0").post(body).build()
                     ymClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("result")
@@ -796,6 +1008,10 @@ class AmorikMedia(
                 val res = fetchYandexJson("https://api.music.yandex.net/albums/$aid/with-tracks").optJSONObject("result")
                     ?: throw IllegalStateException("Альбом Яндекс Музыки не найден")
                 val title = res.optString("title", "Альбом Яндекс Музыки")
+                val relYear = res.optInt("year", 0).takeIf { it > 1900 }?.toString()
+                val artNames = res.optJSONArray("artists")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optString("name")?.trim()?.takeIf { n -> n.isNotEmpty() } }.joinToString(", ")
+                }?.ifEmpty { null } ?: "Яндекс Музыка"
                 val cov = yandexCoverUrl(res.optString("coverUri", "").ifBlank { res.optString("ogImage", "") }, "600x600")
                 val items = JSONArray()
                 val vols = res.optJSONArray("volumes")
@@ -807,8 +1023,9 @@ class AmorikMedia(
                         }
                     }
                 }
-                return JSONObject().put("kind", "playlist").put("platform", "yandex_import")
-                    .put("title", title).put("author", "Яндекс Музыка")
+                return JSONObject().put("kind", "album").put("platform", "yandex_import")
+                    .put("title", title).put("author", artNames)
+                    .put("release_year", relYear ?: JSONObject.NULL)
                     .put("cover_url", cov ?: JSONObject.NULL).put("items", items)
             }
             "yandex_artist" -> {
@@ -1640,6 +1857,9 @@ class AmorikMedia(
                     val mime = mimeForFile(finalFile)
                     val updated = db.updateTrackMedia(trackId, audioFile = finalFile.name, audioMime = mime) ?: cur
                     if (exportMusic) runCatching { exportTrackToDeviceMusic(updated, finalFile) }
+                    if (s.optBoolean("auto_download_video", false) && !s.optBoolean("data_saver", false) && !updated.optBoolean("is_video_cached", false)) {
+                        runCatching { return cacheTrackVideo(trackId) }
+                    }
                     return updated
                 }
             }
@@ -1688,6 +1908,9 @@ class AmorikMedia(
             val savedFile = if (savedName.isNotEmpty()) File(settings.audioDir, savedName) else null
             if (exportMusic && savedFile != null && savedFile.isFile) {
                 runCatching { exportTrackToDeviceMusic(updated, savedFile) }
+            }
+            if (s.optBoolean("auto_download_video", false) && !ds && !updated.optBoolean("is_video_cached", false)) {
+                runCatching { return cacheTrackVideo(trackId) }
             }
             return updated
         }
@@ -1979,6 +2202,102 @@ class AmorikMedia(
             }
             return cur
         }
+    }
+
+    fun removeTrackVideoCache(trackId: Long): JSONObject {
+        synchronized(lockFor("vid:$trackId")) {
+            val cur = db.getTrack(trackId) ?: throw IllegalStateException("Трек не найден")
+            File(settings.videoDir, "vid_$trackId.mp4").delete()
+            File(settings.videoDir, "vid_tr_$trackId.mp4").delete()
+            val vf = if (cur.isNull("video_file")) null else cur.optString("video_file", "")
+            if (!vf.isNullOrBlank()) File(settings.videoDir, vf).delete()
+            return db.updateTrackMedia(trackId, clearVideo = true) ?: cur
+        }
+    }
+
+    fun resolveTrackLoudnessGain(trackId: Long): Double {
+        val tr = db.getTrack(trackId) ?: return 1.0
+        if (!tr.isNull("loudness_db")) return tr.optDouble("loudness_gain", 1.0)
+        val srcUrl = if (tr.isNull("source_url")) "" else tr.optString("source_url", "")
+        if ("youtube.com" in srcUrl.lowercase() || "youtu.be" in srcUrl.lowercase() || "music.youtube.com" in srcUrl.lowercase()) {
+            val vid = Regex("""(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})""").find(srcUrl)?.groupValues?.get(1)
+            if (!vid.isNullOrBlank()) {
+                val dbVal = fetchYoutubeLoudnessDb(vid)
+                if (dbVal != null) {
+                    db.setTrackLoudnessDb(trackId, dbVal)
+                    return db.loudnessDbToGain(dbVal)
+                }
+            }
+        }
+        val af = if (tr.isNull("audio_file")) null else tr.optString("audio_file", "")
+        if (!af.isNullOrBlank()) {
+            val file = File(settings.audioDir, af)
+            if (file.isFile && file.length() > 1024) {
+                val measured = measureFfmpegLoudnessDb(file)
+                if (measured != null) {
+                    db.setTrackLoudnessDb(trackId, measured)
+                    return db.loudnessDbToGain(measured)
+                }
+            }
+        }
+        return 1.0
+    }
+
+    private fun fetchYoutubeLoudnessDb(videoId: String): Double? {
+        return runCatching {
+            val payload = JSONObject()
+                .put("videoId", videoId)
+                .put(
+                    "context",
+                    JSONObject().put(
+                        "client",
+                        JSONObject()
+                            .put("clientName", "ANDROID_VR")
+                            .put("clientVersion", "1.60.19")
+                            .put("hl", "ru")
+                            .put("gl", "RU")
+                    )
+                )
+            val req = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .header("User-Agent", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1)")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val root = JSONObject(resp.body?.string() ?: "{}")
+                val ac = root.optJSONObject("playerConfig")?.optJSONObject("audioConfig") ?: return null
+                if (ac.has("loudnessDb")) ac.optDouble("loudnessDb")
+                else if (ac.has("perceptualLoudnessDb")) ac.optDouble("perceptualLoudnessDb")
+                else null
+            }?.takeIf { !it.isNaN() && !it.isInfinite() }
+        }.getOrNull()
+    }
+
+    private fun measureFfmpegLoudnessDb(file: File): Double? {
+        return runCatching {
+            val session = FFmpegKit.executeWithArguments(
+                arrayOf("-hide_banner", "-t", "45", "-i", file.absolutePath, "-af", "volumedetect", "-f", "null", "-")
+            )
+            val logs = session.allLogsAsString ?: ""
+            val m = Regex("""mean_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB""").find(logs) ?: return null
+            val meanDb = m.groupValues[1].toDoubleOrNull() ?: return null
+            (meanDb - (-16.0)).coerceIn(-16.0, 14.0)
+        }.getOrNull()
+    }
+
+    fun decodeQrImageBytes(bytes: ByteArray): String? {
+        val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val w = bmp.width
+        val h = bmp.height
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        bmp.recycle()
+        val source = com.google.zxing.RGBLuminanceSource(w, h, pixels)
+        val bitmap = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+        return runCatching {
+            com.google.zxing.MultiFormatReader().decode(bitmap)?.text?.trim()?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
     }
 
     fun downloadCoverHashed(url: String?): String? {
@@ -2342,7 +2661,7 @@ class AmorikMedia(
             if (art.isBlank() || cleanTitle.isBlank()) continue
             val lovhUrl = "https://api.lyrics.ovh/v1/${encPath(art)}/${encPath(cleanTitle)}"
             val txt = runCatching {
-                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.15").build()
+                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.2.0").build()
                 http.newCall(req).execute().use { r ->
                     if (!r.isSuccessful) null
                     else JSONObject(r.body?.string() ?: "{}").optString("lyrics", "").trim().takeIf { it.isNotEmpty() }
@@ -2380,7 +2699,7 @@ class AmorikMedia(
         var url = "https://lrclib.net/api/get?track_name=${encParam(title)}&artist_name=${encParam(artist)}"
         if (durationMs > 0) url += "&duration=${maxOf(1L, durationMs / 1000L)}"
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.15").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.2.0").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) null else lrclibJsonToResult(JSONObject(r.body?.string() ?: "{}"))
             }
@@ -2389,7 +2708,7 @@ class AmorikMedia(
 
     private fun fetchLrclibSearch(url: String, wantTitle: String, wantArtist: String, durationMs: Long): JSONObject? {
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.15").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.2.0").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null
                 val arr = JSONArray(r.body?.string() ?: "[]")

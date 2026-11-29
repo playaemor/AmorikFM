@@ -28,6 +28,8 @@ class AmorikDb(
                 name TEXT NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
                 author TEXT NOT NULL DEFAULT 'Вы',
+                kind TEXT NOT NULL DEFAULT 'playlist',
+                release_year TEXT,
                 cover_file TEXT,
                 cover_remote_url TEXT,
                 spotify_id TEXT,
@@ -107,6 +109,8 @@ class AmorikDb(
         if ("lyrics" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN lyrics TEXT")
         if ("lyrics_synced" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN lyrics_synced TEXT")
         if ("listened_ms" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN listened_ms INTEGER NOT NULL DEFAULT 0")
+        if ("loudness_db" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN loudness_db REAL")
+        if ("album" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN album TEXT")
 
         val plCols = mutableSetOf<String>()
         db.rawQuery("PRAGMA table_info(playlists)", null).use { c ->
@@ -115,6 +119,8 @@ class AmorikDb(
         if ("cover_remote_url" !in plCols) db.execSQL("ALTER TABLE playlists ADD COLUMN cover_remote_url TEXT")
         if ("spotify_id" !in plCols) db.execSQL("ALTER TABLE playlists ADD COLUMN spotify_id TEXT")
         if ("is_pinned" !in plCols) db.execSQL("ALTER TABLE playlists ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
+        if ("kind" !in plCols) db.execSQL("ALTER TABLE playlists ADD COLUMN kind TEXT NOT NULL DEFAULT 'playlist'")
+        if ("release_year" !in plCols) db.execSQL("ALTER TABLE playlists ADD COLUMN release_year TEXT")
         runCatching {
             db.execSQL("UPDATE playlists SET description = '' WHERE description LIKE 'Импортировано (%)' OR description LIKE '%(spotify_import)%'")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_tracks_source_url ON tracks(source_url)")
@@ -231,11 +237,15 @@ class AmorikDb(
         val lp = c.getStringOrNull("lyrics")
         val ls = c.getStringOrNull("lyrics_synced")
         val hasLyrics = !lp.isNullOrBlank() || !ls.isNullOrBlank()
+        val lIdx = c.getColumnIndex("loudness_db")
+        val loudnessDb: Double? = if (lIdx >= 0 && !c.isNull(lIdx)) c.getDouble(lIdx) else null
+        val loudnessGain = loudnessDbToGain(loudnessDb)
 
         val obj = JSONObject()
             .put("id", id)
             .put("title", c.getString(c.getColumnIndexOrThrow("title")))
             .put("artist", c.getString(c.getColumnIndexOrThrow("artist")))
+            .put("album", c.getStringOrNull("album") ?: JSONObject.NULL)
             .put("duration_ms", c.getLong(c.getColumnIndexOrThrow("duration_ms")))
             .put("source_type", srcType)
             .put("source_url", rawSrcUrl ?: JSONObject.NULL)
@@ -252,6 +262,8 @@ class AmorikDb(
             .put("stream_url", "/api/tracks/$id/stream")
             .put("video_file", if (isVideoCached) vf else JSONObject.NULL)
             .put("has_video", hasVideo)
+            .put("loudness_db", loudnessDb ?: JSONObject.NULL)
+            .put("loudness_gain", loudnessGain)
             .put("accent_color", c.getStringOrNull("accent_color") ?: JSONObject.NULL)
             .put("is_explicit", c.getInt(c.getColumnIndexOrThrow("is_explicit")) == 1)
             .put("is_liked", c.getInt(c.getColumnIndexOrThrow("is_liked")) == 1)
@@ -293,6 +305,8 @@ class AmorikDb(
             .put("name", c.getString(c.getColumnIndexOrThrow("name")))
             .put("description", c.getString(c.getColumnIndexOrThrow("description")))
             .put("author", c.getString(c.getColumnIndexOrThrow("author")))
+            .put("kind", if (c.getStringOrNull("kind") == "album") "album" else "playlist")
+            .put("release_year", c.getStringOrNull("release_year") ?: JSONObject.NULL)
             .put("cover_url", coverUrl)
             .put("cover_remote_url", cru ?: JSONObject.NULL)
             .put("spotify_id", c.getStringOrNull("spotify_id") ?: JSONObject.NULL)
@@ -332,12 +346,16 @@ class AmorikDb(
         author: String = "Вы",
         coverFile: String? = null,
         spotifyId: String? = null,
-        isPinned: Boolean = false
+        isPinned: Boolean = false,
+        kind: String = "playlist",
+        releaseYear: String? = null
     ): JSONObject {
         val vals = ContentValues().apply {
             put("name", name.trim())
             put("description", description.trim())
             put("author", author.trim().ifEmpty { "Вы" })
+            put("kind", if (kind.trim() == "album") "album" else "playlist")
+            if (!releaseYear.isNullOrBlank()) put("release_year", releaseYear.trim())
             if (!coverFile.isNullOrBlank()) put("cover_file", coverFile)
             if (!spotifyId.isNullOrBlank()) put("spotify_id", spotifyId)
             put("is_pinned", if (isPinned) 1 else 0)
@@ -348,11 +366,20 @@ class AmorikDb(
     }
 
     @Synchronized
-    fun updatePlaylist(id: Long, name: String?, description: String?, coverFile: String?): JSONObject? {
+    fun updatePlaylist(
+        id: Long,
+        name: String?,
+        description: String?,
+        coverFile: String?,
+        kind: String? = null,
+        author: String? = null
+    ): JSONObject? {
         val vals = ContentValues()
         if (name != null && name.isNotBlank()) vals.put("name", name.trim())
         if (description != null) vals.put("description", description.trim())
         if (coverFile != null) vals.put("cover_file", coverFile)
+        if (kind != null) vals.put("kind", if (kind.trim() == "album") "album" else "playlist")
+        if (author != null) vals.put("author", author.trim().ifEmpty { "Вы" })
         if (vals.size() > 0) {
             writableDatabase.update("playlists", vals, "id = ?", arrayOf(id.toString()))
         }
@@ -814,6 +841,40 @@ class AmorikDb(
         writableDatabase.execSQL("UPDATE tracks SET video_file = NULL")
     }
 
+    fun loudnessDbToGain(dbVal: Double?): Double {
+        if (dbVal == null || dbVal.isNaN() || dbVal.isInfinite()) return 1.0
+        val clamped = (-dbVal).coerceIn(-15.0, 9.0)
+        val g = Math.pow(10.0, clamped / 20.0)
+        return kotlin.math.round(g * 1000.0) / 1000.0
+    }
+
+    @Synchronized
+    fun setTrackLoudnessDb(id: Long, dbVal: Double) {
+        if (dbVal.isNaN() || dbVal.isInfinite()) return
+        val cv = ContentValues().apply { put("loudness_db", dbVal) }
+        writableDatabase.update("tracks", cv, "id = ?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun listTopSeedArtists(limit: Int = 14): List<String> {
+        val out = mutableListOf<String>()
+        readableDatabase.rawQuery(
+            """
+            SELECT artist,
+                   SUM(play_count * 3 + CASE WHEN is_liked = 1 THEN 5 ELSE 0 END + (listened_ms / 60000) + 1) AS weight
+            FROM tracks
+            WHERE TRIM(artist) != '' AND artist != 'Неизвестный исполнитель'
+            GROUP BY LOWER(artist)
+            ORDER BY weight DESC, MAX(id) DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.coerceAtLeast(1).toString())
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.getString(0))
+        }
+        return out
+    }
+
     @Synchronized
     fun updateTrackCover(id: Long, coverFile: String?, coverRemoteUrl: String?): JSONObject? {
         val cv = ContentValues()
@@ -869,6 +930,8 @@ class AmorikDb(
                     .put("name", detail.optString("name"))
                     .put("description", detail.optString("description"))
                     .put("author", detail.optString("author"))
+                    .put("kind", detail.optString("kind", "playlist"))
+                    .put("release_year", if (detail.isNull("release_year")) JSONObject.NULL else detail.optString("release_year"))
                     .put("spotify_id", if (detail.isNull("spotify_id")) JSONObject.NULL else detail.optString("spotify_id"))
                     .put("is_pinned", detail.optBoolean("is_pinned", false))
                     .put("cover_remote_url", if (detail.isNull("cover_remote_url")) JSONObject.NULL else detail.optString("cover_remote_url"))
@@ -921,7 +984,9 @@ class AmorikDb(
                     dp.optString("author", "Вы"),
                     null,
                     dSp,
-                    dp.optBoolean("is_pinned", false)
+                    dp.optBoolean("is_pinned", false),
+                    dp.optString("kind", "playlist"),
+                    if (dp.isNull("release_year")) null else dp.optString("release_year")
                 ).getLong("id")
             }
 

@@ -1,14 +1,14 @@
 {
-  "version": "2.1.15",
-  "version_code": 17,
-  "tag": "v2.1.15",
-  "release_url": "https://github.com/playaemor/AmorikFM/releases/tag/v2.1.15",
-  "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.15/AmorikFM_Setup.exe",
-  "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.15/AmorikFM.apk",
-  "ios_version": "2.1.17",
-  "ios_version_code": 19,
-  "ios_tag": "ios-v2.1.17",
-  "ios_ipa_url": "https://github.com/playaemor/AmorikFM/releases/download/ios-v2.1.17/AmorikFM.ipa",
-  "notes": "AmorikFM v2.1.15:\n• Исправлено воспроизведение треков на iPhone (iOS) и при отсутствии yt-dlp: обновлён встроенный экстрактор YouTube (VisionOS + visitorData), починен разбор потоков SoundCloud (HLS M4A / MP3) и нормализован заголовок MP4 (ftypiso6) для Apple AVPlayer.\n• Полностью отключено случайное приближение и отдаление (pinch-to-zoom и double-tap) внутри приложения на iPhone и iPad.\n• Включает все возможности v2.1.14 для ПК, Android и iOS.",
-  "ios_notes": "AmorikFM для iPhone / iPad (ios-v2.1.17):\n• Плавное закрашивание текста песен на iPhone: покадровая 60–120 FPS интерполяция времени воспроизведения и мягкий градиент закрашивания слов без рывков.\n• Включает все исправления ios-v2.1.16 (нативный AVPlayer, быстрый старт HLS и скрытие встроенных обновлений на iOS)."
+  "version": "2.2.0",
+  "version_code": 18,
+  "tag": "v2.2.0",
+  "release_url": "https://github.com/playaemor/AmorikFM/releases/tag/v2.2.0",
+  "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.2.0/AmorikFM_Setup.exe",
+  "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.2.0/AmorikFM.apk",
+  "ios_version": "2.2.0",
+  "ios_version_code": 20,
+  "ios_tag": "v2.2.0",
+  "ios_ipa_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.2.0/AmorikFM.ipa",
+  "notes": "AmorikFM v2.2.0 (Windows, Android и iPhone):\n• Постоянный уровень громкости (нормализация включена по умолчанию в настройках).\n• Альбомы: отдельный раздел «Альбомы», поиск альбомов и импорт из Яндекс Музыки, Spotify, Apple Music и YouTube Music.\n• Расширенные рекомендации: 16 категорий в Ленте открытий + персональный подбор по вашим прослушиваниям и лайкам.\n• Рекомендации на основе плейлиста внизу каждого плейлиста и автоматическое продолжение воспроизведения рекомендациями.\n• Обмен треками, плейлистами и альбомами с друзьями по QR-коду и ссылкам amorikfm:// прямо внутри AmorikFM.\n• Кнопки управления воспроизведением при наведении на иконку окна AmorikFM на панели задач Windows.\n• Новые стили оформления помимо матового стекла (Матовый монолит, AMOLED Чёрный, Неоновое свечение, Ретро Винил) + 12 цветовых тем.\n• Офлайн-скачивание видеофонов: галочка автозагрузки вместе с треками в настройках и отдельная кнопка в меню трека.\n• Исправлено выравнивание кнопок и панелей действий на мобильных устройствах.",
+  "ios_notes": "AmorikFM v2.2.0 для iPhone / iPad включает постоянную громкость, альбомы, QR/ссылки amorikfm://, рекомендации после плейлиста в фоне, новые стили тем, офлайн-видеофоны и выравнивание мобильных кнопок."
 }

@@ -60,6 +60,12 @@ class LocalHttpServer(
 ) {
     private val pool = Executors.newCachedThreadPool()
     private val jobs = ConcurrentHashMap<String, BatchJobState>()
+    private val shares = ConcurrentHashMap<String, String>()
+
+    companion object {
+        @Volatile
+        var pendingDeepLink: String? = null
+    }
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -202,7 +208,7 @@ class LocalHttpServer(
                         JSONObject()
                             .put("ok", true)
                             .put("app", "AmorikFM")
-                            .put("version", "2.1.15")
+                            .put("version", "2.2.0")
                             .put("ytdlp", true)
                             .put("ffmpeg", true)
                             .put("track_count", tracks.length())
@@ -222,7 +228,9 @@ class LocalHttpServer(
                     val body = JSONObject(String(req.body, Charsets.UTF_8))
                     val name = body.optString("name", "").trim()
                     if (name.isEmpty()) return sendErr(out, 400, "Укажите название плейлиста")
-                    val pl = db.createPlaylist(name, body.optString("description", ""), body.optString("author", "Вы"))
+                    val kind = body.optString("kind", "playlist")
+                    val relYear = if (body.isNull("release_year")) null else body.optString("release_year")
+                    val pl = db.createPlaylist(name, body.optString("description", ""), body.optString("author", "Вы"), null, null, false, kind, relYear)
                     triggerBgDrivePush()
                     sendJson(out, 200, pl)
                 }
@@ -237,7 +245,9 @@ class LocalHttpServer(
                                 id,
                                 if (b.has("name")) b.optString("name") else null,
                                 if (b.has("description")) b.optString("description") else null,
-                                null
+                                null,
+                                if (b.has("kind") && !b.isNull("kind")) b.optString("kind") else null,
+                                if (b.has("author") && !b.isNull("author")) b.optString("author") else null
                             ) ?: return sendErr(out, 404, "Плейлист не найден")
                             triggerBgDrivePush()
                             sendJson(out, 200, upd)
@@ -311,14 +321,43 @@ class LocalHttpServer(
                 p.matches(Regex("^/api/playlists/\\d+/cache-all$")) && req.method == "POST" -> {
                     val plId = p.split("/")[3].toLong()
                     val pl = db.getPlaylist(plId) ?: return sendErr(out, 404, "Плейлист не найден")
+                    val s = settings.load()
+                    val autoVid = s.optBoolean("auto_download_video", false)
+                    val ds = s.optBoolean("data_saver", false)
                     val tracks = pl.optJSONArray("tracks") ?: JSONArray()
                     val uncached = mutableListOf<Long>()
                     for (i in 0 until tracks.length()) {
                         val t = tracks.getJSONObject(i)
-                        if (!t.optBoolean("is_cached")) uncached.add(t.getLong("id"))
+                        val needAud = !t.optBoolean("is_cached")
+                        val needVid = autoVid && !ds && !t.optBoolean("is_video_cached") && (t.isNull("has_video") || t.optBoolean("has_video", true))
+                        if (needAud || needVid) uncached.add(t.getLong("id"))
                     }
                     val jobId = startBatchJob(uncached, pl.optString("name"))
                     sendJson(out, 200, JSONObject().put("job_id", jobId).put("queued", uncached.size))
+                }
+
+                p.matches(Regex("^/api/playlists/\\d+/recommendations$")) && req.method == "GET" -> {
+                    val plId = p.split("/")[3].toLong()
+                    val pl = db.getPlaylist(plId) ?: return sendErr(out, 404, "Плейлист не найден")
+                    val offset = req.query["offset"]?.toIntOrNull() ?: 0
+                    val limit = (req.query["limit"]?.toIntOrNull() ?: 10).coerceIn(4, 24)
+                    val plTracks = pl.optJSONArray("tracks") ?: JSONArray()
+                    val seeds = mutableListOf<Pair<String, String>>()
+                    val existingKeys = HashSet<String>()
+                    val existingUrls = HashSet<String>()
+                    for (i in 0 until plTracks.length()) {
+                        val t = plTracks.getJSONObject(i)
+                        val a = t.optString("artist", "")
+                        val tt = t.optString("title", "")
+                        existingKeys.add("${a.trim().lowercase()}|${tt.trim().lowercase()}")
+                        if (!t.isNull("source_url")) existingUrls.add(t.optString("source_url"))
+                        seeds.add(a to tt)
+                    }
+                    if (seeds.isEmpty()) {
+                        db.listTopSeedArtists(8).forEach { seeds.add(it to "") }
+                    }
+                    val recs = media.playlistRecommendations(seeds, existingKeys, existingUrls, offset, limit)
+                    sendJson(out, 200, JSONObject().put("playlist_id", plId).put("items", recs))
                 }
 
                 p.startsWith("/api/jobs/") -> {
@@ -476,6 +515,17 @@ class LocalHttpServer(
                     sendJson(out, 200, media.cacheTrackVideo(id))
                 }
 
+                p.matches(Regex("^/api/tracks/\\d+/cache-video$")) && req.method == "DELETE" -> {
+                    val id = p.split("/")[3].toLong()
+                    sendJson(out, 200, media.removeTrackVideoCache(id))
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/loudness$")) && req.method == "GET" -> {
+                    val id = p.split("/")[3].toLong()
+                    val gain = media.resolveTrackLoudnessGain(id)
+                    sendJson(out, 200, JSONObject().put("ok", true).put("track_id", id).put("loudness_gain", gain))
+                }
+
                 p.matches(Regex("^/api/tracks/\\d+/source$")) && req.method == "POST" -> {
                     val id = p.split("/")[3].toLong()
                     val b = JSONObject(String(req.body, Charsets.UTF_8))
@@ -551,11 +601,13 @@ class LocalHttpServer(
                     val cat = req.query["category"] ?: "for_you"
                     val plat = req.query["platform"] ?: "all"
                     val page = req.query["page"]?.toIntOrNull() ?: 1
-                    val tracks = db.listTracks(false, "")
-                    val seeds = mutableListOf<String>()
-                    for (i in 0 until minOf(15, tracks.length())) {
-                        val a = tracks.getJSONObject(i).optString("artist", "")
-                        if (a.isNotBlank() && a !in seeds) seeds.add(a)
+                    val seeds = db.listTopSeedArtists(14).toMutableList()
+                    if (seeds.isEmpty()) {
+                        val tracks = db.listTracks(false, "")
+                        for (i in 0 until minOf(15, tracks.length())) {
+                            val a = tracks.getJSONObject(i).optString("artist", "")
+                            if (a.isNotBlank() && a !in seeds) seeds.add(a)
+                        }
                     }
                     val list = media.discoveryFeed(cat, plat, page, seeds)
                     val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
@@ -563,6 +615,18 @@ class LocalHttpServer(
                         out, 200,
                         JSONObject().put("category", cat).put("platform", plat).put("page", page)
                             .put("has_more", list.isNotEmpty() && page < 20).put("items", arr)
+                    )
+                }
+
+                p == "/api/media/albums" -> {
+                    val q = req.query["q"] ?: ""
+                    val page = req.query["page"]?.toIntOrNull() ?: 1
+                    val limit = req.query["limit"]?.toIntOrNull() ?: 12
+                    val arr = media.searchAlbums(q, page, limit)
+                    sendJson(
+                        out, 200,
+                        JSONObject().put("query", q).put("page", page)
+                            .put("has_more", arr.length() >= limit).put("items", arr)
                     )
                 }
 
@@ -792,6 +856,37 @@ class LocalHttpServer(
                     sendJson(out, 200, JSONObject().put("ok", true).put("repaired", fixed))
                 }
 
+                p == "/api/share" && req.method == "POST" -> {
+                    val token = UUID.randomUUID().toString().replace("-", "").take(10)
+                    if (shares.size > 64) shares.clear()
+                    shares[token] = String(req.body, Charsets.UTF_8)
+                    sendJson(out, 200, JSONObject().put("ok", true).put("token", token).put("port", port).put("path", "/api/share/$token"))
+                }
+
+                p.startsWith("/api/share/") && p != "/api/share/decode-qr" && req.method == "GET" -> {
+                    val token = p.removePrefix("/api/share/")
+                    val raw = shares[token] ?: return sendErr(out, 404, "Общая ссылка не найдена")
+                    sendJson(out, 200, JSONObject(raw))
+                }
+
+                p == "/api/share/decode-qr" && req.method == "POST" -> {
+                    val parts = parseMultipart(req)
+                    val filePart = parts.find { it.name == "file" } ?: return sendErr(out, 400, "Выберите изображение с QR-кодом")
+                    val text = media.decodeQrImageBytes(filePart.bytes)
+                        ?: return sendErr(out, 400, "QR-код на изображении не распознан")
+                    sendJson(out, 200, JSONObject().put("ok", true).put("text", text))
+                }
+
+                p == "/api/native/playback-state" && req.method == "POST" -> {
+                    sendJson(out, 200, JSONObject().put("ok", true))
+                }
+
+                p == "/api/native/pending-link" && req.method == "GET" -> {
+                    val link = pendingDeepLink
+                    pendingDeepLink = null
+                    sendJson(out, 200, JSONObject().put("link", link ?: JSONObject.NULL))
+                }
+
                 else -> sendErr(out, 404, "Not found")
             }
         } catch (t: Throwable) {
@@ -813,10 +908,12 @@ class LocalHttpServer(
             it.percent = 20
             it.statusText = if (items.length() > 1) "Найдено треков: ${items.length()}. Подготовка..." else "Подготовка трека..."
         }
-        if (plId == null && (info.optString("kind") == "playlist" || !newName.isNullOrBlank())) {
+        if (plId == null && (info.optString("kind") == "playlist" || info.optString("kind") == "album" || !newName.isNullOrBlank())) {
             val plTitle = newName?.takeIf { it.isNotBlank() } ?: info.optString("title", "Плейлист")
             val covFile = media.downloadCoverImage(if (info.isNull("cover_url")) null else info.optString("cover_url"), "pl_${UUID.randomUUID().toString().take(8)}")
-            plId = db.createPlaylist(plTitle, "", info.optString("author", "Импорт"), covFile).getLong("id")
+            val kindStr = if (info.optString("kind") == "album") "album" else "playlist"
+            val relYear = if (info.isNull("release_year")) null else info.optString("release_year")
+            plId = db.createPlaylist(plTitle, "", info.optString("author", "Импорт"), covFile, null, false, kindStr, relYear).getLong("id")
         }
         job?.let {
             it.playlistId = plId
@@ -1229,7 +1326,7 @@ class LocalHttpServer(
     }
 
     private fun checkGithubUpdate(): JSONObject {
-        val curVer = "2.1.15"
+        val curVer = "2.2.0"
         val client = OkHttpDownloader.getInstance().client
         val repo = "playaemor/AmorikFM"
 
@@ -1344,7 +1441,7 @@ class LocalHttpServer(
         val dlClient = OkHttpDownloader.getInstance().client.newBuilder()
             .readTimeout(180, TimeUnit.SECONDS)
             .build()
-        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.15").build()
+        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.2.0").build()
         dlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Ошибка скачивания APK (HTTP ${resp.code})")
             resp.body?.byteStream()?.use { inp ->

@@ -45,6 +45,10 @@
           <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l4.74 4.73a1 1 0 0 0 1.42-1.42l-4.73-4.74A7.5 7.5 0 0 0 10.5 3zm-5.5 7.5a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0z"/></svg>
           <span>Поиск</span>
         </button>
+        <button class="nav-item" data-nav="albums" id="navAlbumsBtn">
+          <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 14.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9zm0-6a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z"/></svg>
+          <span>Альбомы</span>
+        </button>
         <button class="nav-item" data-nav="import" id="navImportBtn">
           <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
           <span>Импорт</span>
@@ -92,6 +96,10 @@
           </button>
           <button class="icon-btn" id="settingsBtn" title="Настройки">
             <svg viewBox="0 0 24 24" width="19" height="19"><path fill="currentColor" d="M19.14 12.94a7.49 7.49 0 0 0 .05-.94 7.49 7.49 0 0 0-.05-.94l2.03-1.58a.48.48 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.2 7.2 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54a7.2 7.2 0 0 0-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.71 8.87a.48.48 0 0 0 .12.61l2.03 1.58a7.49 7.49 0 0 0-.05.94 7.49 7.49 0 0 0 .05.94l-2.03 1.58a.48.48 0 0 0-.12.61l1.92 3.32a.49.49 0 0 0 .59.22l2.39-.96c.5.39 1.05.71 1.62.94l.36 2.54a.48.48 0 0 0 .48.41h3.84a.48.48 0 0 0 .48-.41l.36-2.54a7.2 7.2 0 0 0 1.62-.94l2.39.96a.49.49 0 0 0 .59-.22l1.92-3.32a.48.48 0 0 0-.12-.61zM12 15.6A3.6 3.6 0 1 1 15.6 12 3.6 3.6 0 0 1 12 15.6z"/></svg>
+          </button>
+          <button class="pill-secondary account-btn" id="openShareCodeBtn" title="Открыть ссылку или QR-код">
+            <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M3 11h8V3H3v8zm2-6h4v4H5V5zm8-2v8h8V3h-8zm6 6h-4V5h4v4zM3 21h8v-8H3v8zm2-6h4v4H5v-4zm13 2h-2v2h2v2h-2v-2h-2v2h-2v-4h4v-2h2v2zm2-4h-2v2h2v-2zm0 6h2v2h-2v-2zm-6-6h2v2h-2v-2z"/></svg>
+            <span>QR / Ссылка</span>
           </button>
           <button class="pill-secondary account-btn" id="transferBtn" title="Перенос треков на другое устройство">
             <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>
@@ -278,6 +286,7 @@
   <input type="file" id="playlistCoverInput" accept=".jpg,.jpeg,.png,.webp" class="hidden" />
   <input type="file" id="customBgInput" accept=".jpg,.jpeg,.png,.webp" class="hidden" />
   <input type="file" id="profileFileInput" accept=".json,application/json,text/plain" class="hidden" />
+  <input type="file" id="qrImageFileInput" accept="image/*" class="hidden" />
 
   <div id="modalBackdrop" class="modal-backdrop hidden">
     <div class="modal-dialog" id="modalDialog"></div>
@@ -286,6 +295,7 @@
   <div id="toastStack" class="toast-stack"></div>
 
   <audio id="audioPlayer" preload="auto"></audio>
+  <script src="/static/qr.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -21,6 +21,7 @@ class SettingsStore(context: Context) {
             .put("glass_blur", true)
             .put("perf_mode", false)
             .put("theme", "amorik")
+            .put("surface_style", "glass")
             .put(
                 "custom_colors",
                 JSONObject()
@@ -34,6 +35,8 @@ class SettingsStore(context: Context) {
             .put("download_format", "mp3")
             .put("export_to_music", true)
             .put("auto_cache_frequent", true)
+            .put("loudness_normalization", true)
+            .put("auto_download_video", false)
 
         if (settingsFile.isFile) {
             runCatching {
@@ -60,8 +63,9 @@ class SettingsStore(context: Context) {
         val cur = load()
         val keys = listOf(
             "auto_download", "data_saver", "video_bg_mode",
-            "glass_blur", "perf_mode", "theme", "custom_colors", "cover_repair_v21",
-            "download_format", "export_to_music", "auto_cache_frequent"
+            "glass_blur", "perf_mode", "theme", "surface_style", "custom_colors", "cover_repair_v21",
+            "download_format", "export_to_music", "auto_cache_frequent",
+            "loudness_normalization", "auto_download_video"
         )
         for (k in keys) {
             if (patch.has(k) && !patch.isNull(k)) {
@@ -84,7 +88,7 @@ class SettingsStore(context: Context) {
         val audioMb = ((dirBytes(audioDir) / (1024.0 * 1024.0)) * 10.0).toLong() / 10.0
         val videoMb = ((dirBytes(videoDir) / (1024.0 * 1024.0)) * 10.0).toLong() / 10.0
         return JSONObject()
-            .put("version", "2.1.15")
+            .put("version", "2.2.0")
             .put("platform", "android")
             .put("auto_download", s.optBoolean("auto_download", false))
             .put("data_saver", s.optBoolean("data_saver", false))
@@ -92,11 +96,14 @@ class SettingsStore(context: Context) {
             .put("glass_blur", s.optBoolean("glass_blur", true))
             .put("perf_mode", s.optBoolean("perf_mode", false))
             .put("theme", s.optString("theme", "amorik"))
+            .put("surface_style", s.optString("surface_style", "glass"))
             .put("custom_colors", s.optJSONObject("custom_colors") ?: JSONObject())
             .put("custom_bg_url", if (bgValid) "/api/covers/$bgFile" else JSONObject.NULL)
             .put("download_format", s.optString("download_format", "mp3"))
             .put("export_to_music", s.optBoolean("export_to_music", true))
             .put("auto_cache_frequent", s.optBoolean("auto_cache_frequent", true))
+            .put("loudness_normalization", s.optBoolean("loudness_normalization", true))
+            .put("auto_download_video", s.optBoolean("auto_download_video", false))
             .put("music_dir", "Music/AmorikFM")
             .put("video_cache_mb", videoMb)
             .put("audio_cache_mb", audioMb)

@@ -38,6 +38,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         )
         .route("/api/playlists/{id}/reorder", put(reorder_playlist))
         .route("/api/playlists/{id}/cache-all", post(cache_playlist))
+        .route("/api/playlists/{id}/recommendations", get(playlist_recommendations))
         .route("/api/jobs/{job_id}", get(get_job))
         // Tracks
         .route("/api/tracks", get(list_tracks))
@@ -53,7 +54,11 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/api/tracks/{id}/download-file", get(download_track_file))
         .route("/api/tracks/{id}/export-music", post(export_track_music))
         .route("/api/tracks/{id}/lyrics", get(get_track_lyrics).post(save_track_lyrics))
-        .route("/api/tracks/{id}/cache-video", post(cache_track_video))
+        .route(
+            "/api/tracks/{id}/cache-video",
+            post(cache_track_video).delete(delete_track_video_cache),
+        )
+        .route("/api/tracks/{id}/loudness", get(get_track_loudness))
         .route("/api/tracks/{id}/source", post(switch_track_source))
         .route("/api/tracks/{id}/ios-media", get(ios_track_media))
         .route("/api/tracks/{id}/hls.m3u8", get(ios_track_hls))
@@ -62,7 +67,14 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/api/tracks/{id}/video", get(stream_track_video))
         // Discovery & External Media
         .route("/api/media/search", get(search_media))
+        .route("/api/media/albums", get(search_albums))
         .route("/api/media/feed", get(discovery_feed))
+        // Share / Deep links & Native Taskbar Bridge
+        .route("/api/share", post(create_share))
+        .route("/api/share/{token}", get(get_share))
+        .route("/api/share/decode-qr", post(decode_qr_image))
+        .route("/api/native/playback-state", post(update_native_playback_state))
+        .route("/api/native/pending-link", get(take_pending_deep_link))
         .route("/api/media/lyrics", get(get_external_lyrics))
         .route("/api/media/inspect", post(inspect_url))
         .route("/api/media/import-url", post(import_url))
@@ -101,15 +113,23 @@ struct PlaylistCreate {
     description: String,
     #[serde(default = "default_author")]
     author: String,
+    #[serde(default = "default_playlist_kind")]
+    kind: String,
+    release_year: Option<String>,
 }
 fn default_author() -> String {
     "Вы".to_string()
+}
+fn default_playlist_kind() -> String {
+    "playlist".to_string()
 }
 
 #[derive(Deserialize)]
 struct PlaylistUpdate {
     name: Option<String>,
     description: Option<String>,
+    kind: Option<String>,
+    author: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -264,12 +284,15 @@ struct UpdateSettingsPayload {
     glass_blur: Option<bool>,
     perf_mode: Option<bool>,
     theme: Option<String>,
+    surface_style: Option<String>,
     custom_colors: Option<CustomColors>,
     autostart: Option<bool>,
     minimize_to_tray: Option<bool>,
     download_format: Option<String>,
     export_to_music: Option<bool>,
     auto_cache_frequent: Option<bool>,
+    loudness_normalization: Option<bool>,
+    auto_download_video: Option<bool>,
 }
 
 fn deserialize_flexible_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -630,7 +653,14 @@ async fn create_playlist(
     }
     let pl = state
         .db
-        .create_playlist(payload.name, payload.description, payload.author, None)
+        .create_playlist_with_kind(
+            payload.name,
+            payload.description,
+            payload.author,
+            None,
+            payload.kind,
+            payload.release_year,
+        )
         .await?;
     Ok(Json(json!(pl)))
 }
@@ -654,7 +684,7 @@ async fn update_playlist(
 ) -> Result<Json<Value>, AppError> {
     let pl = state
         .db
-        .update_playlist(id, payload.name, payload.description, None)
+        .update_playlist_full(id, payload.name, payload.description, None, payload.kind, payload.author)
         .await?
         .ok_or_else(|| AppError::not_found("Плейлист не найден"))?;
     Ok(Json(json!(pl)))
@@ -970,11 +1000,15 @@ async fn cache_playlist(
         .get_playlist(playlist_id)
         .await?
         .ok_or_else(|| AppError::not_found("Плейлист не найден"))?;
+    let (auto_vid, ds) = {
+        let s = state.settings.read().await;
+        (s.auto_download_video, s.data_saver)
+    };
     let uncached: Vec<i64> = pl
         .tracks
         .unwrap_or_default()
         .into_iter()
-        .filter(|t| !t.is_cached)
+        .filter(|t| !t.is_cached || (auto_vid && !ds && !t.is_video_cached && t.has_video != Some(false)))
         .map(|t| t.id)
         .collect();
     let queued = uncached.len();
@@ -1595,10 +1629,15 @@ async fn discovery_feed(
         .filter(|s| !s.is_empty())
         .collect();
     if seeds.is_empty() {
-        if let Ok(tracks) = state.db.list_tracks(false, String::new()).await {
-            for t in tracks.into_iter().take(15) {
-                if !seeds.contains(&t.artist) {
-                    seeds.push(t.artist);
+        if let Ok(top) = state.db.list_top_seed_artists(14).await {
+            seeds.extend(top);
+        }
+        if seeds.is_empty() {
+            if let Ok(tracks) = state.db.list_tracks(false, String::new()).await {
+                for t in tracks.into_iter().take(15) {
+                    if !seeds.contains(&t.artist) {
+                        seeds.push(t.artist);
+                    }
                 }
             }
         }
@@ -1719,7 +1758,9 @@ async fn run_import_url_core(
     .await;
 
     let mut target_pl_id = payload.playlist_id;
-    if target_pl_id.is_none() && (info.kind == "playlist" || payload.new_playlist_name.is_some()) {
+    if target_pl_id.is_none()
+        && (info.kind == "playlist" || info.kind == "album" || payload.new_playlist_name.is_some())
+    {
         let pl_name = payload.new_playlist_name.unwrap_or_else(|| info.title.clone());
         let cover_file = state
             .media
@@ -1728,9 +1769,21 @@ async fn run_import_url_core(
                 &format!("pl_{}", &Uuid::new_v4().simple().to_string()[..8]),
             )
             .await;
+        let kind_str = if info.kind == "album" {
+            "album".to_string()
+        } else {
+            "playlist".to_string()
+        };
         let new_pl = state
             .db
-            .create_playlist(pl_name, String::new(), info.author.clone(), cover_file)
+            .create_playlist_with_kind(
+                pl_name,
+                String::new(),
+                info.author.clone(),
+                cover_file,
+                kind_str,
+                info.release_year.clone(),
+            )
             .await?;
         target_pl_id = Some(new_pl.id);
     }
@@ -2221,6 +2274,7 @@ async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Value>,
         "glass_blur": s.glass_blur,
         "perf_mode": s.perf_mode,
         "theme": s.theme,
+        "surface_style": s.surface_style,
         "custom_colors": s.custom_colors,
         "custom_bg_url": custom_bg_url,
         "autostart": s.autostart,
@@ -2228,6 +2282,8 @@ async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Value>,
         "download_format": s.download_format,
         "export_to_music": s.export_to_music,
         "auto_cache_frequent": s.auto_cache_frequent,
+        "loudness_normalization": s.loudness_normalization,
+        "auto_download_video": s.auto_download_video,
         "music_dir": user_music_export_dir(&state.paths).to_string_lossy().to_string(),
         "video_cache_mb": ((video_cache_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
         "audio_cache_mb": ((audio_cache_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
@@ -2257,6 +2313,12 @@ async fn update_settings(
     if let Some(v) = payload.theme {
         s.theme = v;
     }
+    if let Some(v) = payload.surface_style {
+        let low = v.trim().to_lowercase();
+        if matches!(low.as_str(), "glass" | "matte" | "oled" | "neon" | "retro") {
+            s.surface_style = low;
+        }
+    }
     if let Some(v) = payload.custom_colors {
         s.custom_colors = v;
     }
@@ -2278,6 +2340,12 @@ async fn update_settings(
     }
     if let Some(v) = payload.auto_cache_frequent {
         s.auto_cache_frequent = v;
+    }
+    if let Some(v) = payload.loudness_normalization {
+        s.loudness_normalization = v;
+    }
+    if let Some(v) = payload.auto_download_video {
+        s.auto_download_video = v;
     }
     state.paths.save_settings(&s)?;
     drop(s);
@@ -2487,6 +2555,184 @@ async fn repair_covers_endpoint(State(state): State<Arc<AppState>>) -> Result<Js
         let _ = state.paths.save_settings(&s);
     }
     Ok(Json(json!({ "ok": true, "repaired": repaired })))
+}
+
+#[derive(Deserialize, Default)]
+struct RecsQuery {
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct AlbumSearchQuery {
+    q: String,
+    #[serde(default = "default_one")]
+    page: usize,
+    #[serde(default = "default_ten")]
+    limit: usize,
+}
+
+#[derive(Deserialize)]
+struct NativePlaybackPayload {
+    playing: bool,
+    #[serde(default)]
+    has_track: bool,
+}
+
+async fn delete_track_video_cache(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, AppError> {
+    let tr = state.media.remove_track_video_cache(id).await?;
+    Ok(Json(json!(tr)))
+}
+
+async fn get_track_loudness(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, AppError> {
+    let gain = state.media.resolve_track_loudness_gain(id).await;
+    Ok(Json(json!({ "ok": true, "track_id": id, "loudness_gain": gain })))
+}
+
+async fn playlist_recommendations(
+    State(state): State<Arc<AppState>>,
+    AxumPath(playlist_id): AxumPath<i64>,
+    Query(q): Query<RecsQuery>,
+) -> Result<Json<Value>, AppError> {
+    let pl = state
+        .db
+        .get_playlist(playlist_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Плейлист не найден"))?;
+    let pl_tracks = pl.tracks.unwrap_or_default();
+    let mut seeds: Vec<(String, String)> = Vec::new();
+    let mut existing_keys = std::collections::HashSet::new();
+    let mut existing_urls = std::collections::HashSet::new();
+    for t in &pl_tracks {
+        existing_keys.insert(format!(
+            "{}|{}",
+            t.artist.trim().to_lowercase(),
+            t.title.trim().to_lowercase()
+        ));
+        if let Some(ref u) = t.source_url {
+            existing_urls.insert(u.clone());
+        }
+        seeds.push((t.artist.clone(), t.title.clone()));
+    }
+    if seeds.is_empty() {
+        if let Ok(top) = state.db.list_top_seed_artists(8).await {
+            for a in top {
+                seeds.push((a, String::new()));
+            }
+        }
+    }
+    let limit = q.limit.unwrap_or(10).clamp(4, 24);
+    let items = state
+        .media
+        .playlist_recommendations(seeds, existing_keys, existing_urls, q.offset, limit)
+        .await?;
+    Ok(Json(json!({ "playlist_id": playlist_id, "items": items })))
+}
+
+async fn search_albums(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AlbumSearchQuery>,
+) -> Result<Json<Value>, AppError> {
+    let items = state.media.search_albums(&q.q, q.page, q.limit).await?;
+    Ok(Json(json!({
+        "query": q.q,
+        "page": q.page,
+        "has_more": items.len() >= q.limit,
+        "items": items
+    })))
+}
+
+async fn create_share(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, AppError> {
+    let token = Uuid::new_v4().simple().to_string()[..10].to_string();
+    let port = *state.bound_port.read().await;
+    {
+        let mut guard = state.shares.lock().await;
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(token.clone(), payload);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "token": token,
+        "port": port,
+        "path": format!("/api/share/{token}")
+    })))
+}
+
+async fn get_share(
+    State(state): State<Arc<AppState>>,
+    AxumPath(token): AxumPath<String>,
+) -> Result<Json<Value>, AppError> {
+    let guard = state.shares.lock().await;
+    let data = guard
+        .get(&token)
+        .cloned()
+        .ok_or_else(|| AppError::not_found("Общая ссылка не найдена или устарела"))?;
+    Ok(Json(data))
+}
+
+async fn decode_qr_image(mut multipart: Multipart) -> Result<Json<Value>, AppError> {
+    let mut raw_bytes: Option<Vec<u8>> = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::bad_request(e.to_string()))?
+    {
+        if field.name() == Some("file") {
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::bad_request(e.to_string()))?;
+            raw_bytes = Some(bytes.to_vec());
+            break;
+        }
+    }
+    let bytes = raw_bytes.ok_or_else(|| AppError::bad_request("Выберите изображение с QR-кодом"))?;
+    let decoded = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| AppError::bad_request(format!("Не удалось прочитать изображение: {e}")))?;
+        let luma = img.to_luma8();
+        let mut prepared = rqrr::PreparedImage::prepare(luma);
+        for grid in prepared.detect_grids() {
+            if let Ok((_, content)) = grid.decode() {
+                if !content.trim().is_empty() {
+                    return Ok(content.trim().to_string());
+                }
+            }
+        }
+        Err(AppError::bad_request("QR-код на изображении не распознан"))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Task join error: {e}")))??;
+    Ok(Json(json!({ "ok": true, "text": decoded })))
+}
+
+async fn update_native_playback_state(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<NativePlaybackPayload>,
+) -> Result<Json<Value>, AppError> {
+    let guard = state.taskbar_tx.read().await;
+    if let Some(ref tx) = *guard {
+        let _ = tx.send((payload.playing, payload.has_track));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn take_pending_deep_link(State(state): State<Arc<AppState>>) -> Result<Json<Value>, AppError> {
+    let link = state.pending_deep_link.lock().await.take();
+    Ok(Json(json!({ "link": link })))
 }
 
 async fn open_music_folder(State(state): State<Arc<AppState>>) -> Result<Json<Value>, AppError> {

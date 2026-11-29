@@ -35,6 +35,7 @@ pub struct AppSettings {
     pub glass_blur: bool,
     pub perf_mode: bool,
     pub theme: String,
+    pub surface_style: String, // "glass" | "matte" | "oled" | "neon" | "retro"
     pub custom_colors: CustomColors,
     pub custom_bg_file: Option<String>,
     pub autostart: bool,
@@ -43,6 +44,8 @@ pub struct AppSettings {
     pub download_format: String, // "mp3" | "flac" | "original"
     pub export_to_music: bool,
     pub auto_cache_frequent: bool,
+    pub loudness_normalization: bool,
+    pub auto_download_video: bool,
 }
 
 impl Default for AppSettings {
@@ -55,6 +58,7 @@ impl Default for AppSettings {
             glass_blur: true,
             perf_mode: false,
             theme: "amorik".to_string(),
+            surface_style: "glass".to_string(),
             custom_colors: CustomColors::default(),
             custom_bg_file: None,
             autostart: false,
@@ -63,6 +67,8 @@ impl Default for AppSettings {
             download_format: "mp3".to_string(),
             export_to_music: true,
             auto_cache_frequent: true,
+            loudness_normalization: true,
+            auto_download_video: false,
         }
     }
 }

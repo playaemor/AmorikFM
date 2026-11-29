@@ -6,6 +6,8 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+mod win_taskbar;
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -22,8 +24,24 @@ fn main() {
     let rt_handle = rt.handle().clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             show_main_window(app);
+            if let Some(link) = args.iter().find(|a| a.starts_with("amorikfm://")) {
+                if let Some(st) = app.try_state::<std::sync::Arc<spotik_core::AppState>>() {
+                    let st_c = st.inner().clone();
+                    let link_c = link.clone();
+                    tauri::async_runtime::spawn(async move {
+                        *st_c.pending_deep_link.lock().await = Some(link_c);
+                    });
+                }
+                if let Some(win) = app.get_webview_window("main") {
+                    if let Ok(q) = serde_json::to_string(link) {
+                        let _ = win.eval(&format!(
+                            "window.__amorikOnDeepLink && window.__amorikOnDeepLink({q});"
+                        ));
+                    }
+                }
+            }
         }))
         .setup(move |app| {
             let paths = AppPaths::discover();
@@ -78,12 +96,30 @@ fn main() {
             }
             let _tray = tray_builder.build(app)?;
 
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(local_url))
+            let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(local_url))
                 .title("AmorikFM")
                 .inner_size(1240.0, 820.0)
                 .min_inner_size(400.0, 620.0)
                 .center()
                 .build()?;
+            let st = app
+                .state::<std::sync::Arc<spotik_core::AppState>>()
+                .inner()
+                .clone();
+            if let Some(arg_link) = std::env::args().skip(1).find(|a| a.starts_with("amorikfm://"))
+            {
+                let st_dl = st.clone();
+                tauri::async_runtime::spawn(async move {
+                    *st_dl.pending_deep_link.lock().await = Some(arg_link);
+                });
+            }
+            let (tb_tx, tb_rx) = tokio::sync::watch::channel((false, false));
+            let st_tb = st.clone();
+            tauri::async_runtime::spawn(async move {
+                *st_tb.taskbar_tx.write().await = Some(tb_tx);
+            });
+            win_taskbar::register_url_protocol();
+            win_taskbar::install(&win, app.handle().clone(), tb_rx);
             Ok(())
         })
         .on_window_event(move |window, event| {

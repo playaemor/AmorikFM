@@ -14,6 +14,7 @@ struct NativeTrackItem {
     let fallbackStreamUrl: String
     let sourceUrl: String
     var isLiked: Bool
+    var loudnessGain: Double
 
     var uniqueKey: String {
         if let id = id, id > 0 {
@@ -41,6 +42,8 @@ struct NativeTrackItem {
         self.fallbackStreamUrl = (dict["stream_url"] as? String) ?? ""
         self.sourceUrl = (dict["source_url"] as? String) ?? ""
         self.isLiked = (dict["is_liked"] as? Bool) ?? false
+        let rawGain = (dict["loudness_gain"] as? NSNumber)?.doubleValue ?? 1.0
+        self.loudnessGain = (rawGain.isFinite && rawGain > 0.05) ? rawGain : 1.0
     }
 }
 
@@ -94,6 +97,10 @@ final class PlaybackController {
     private var preloadedKey: String = ""
     private var preloadedItem: AVPlayerItem?
     private var preloadingInFlightKey: String = ""
+    private var loudnessNormEnabled: Bool = true
+    private var fallbackRecs: [NativeTrackItem] = []
+    private var sourcePlaylistId: Int64?
+    private var fetchingRecs: Bool = false
 
     init() {
         let cfg = URLSessionConfiguration.default
@@ -364,6 +371,9 @@ final class PlaybackController {
                 self.stopPlaybackOnly()
             case "emitState":
                 self.emitStateEvent("sync")
+            case "setLoudnessNorm":
+                self.loudnessNormEnabled = arg > 0.5
+                self.applyCurrentVolume()
             default:
                 break
             }
@@ -380,6 +390,17 @@ final class PlaybackController {
         }
         if let rep = obj["repeat"] as? String {
             repeatMode = rep
+        }
+        if let norm = obj["loudness_norm"] as? Bool {
+            loudnessNormEnabled = norm
+        }
+        if let pid = (obj["playlist_id"] as? NSNumber)?.int64Value, pid > 0 {
+            sourcePlaylistId = pid
+        } else if obj.keys.contains("playlist_id") && obj["playlist_id"] is NSNull {
+            sourcePlaylistId = nil
+        }
+        if let recsRaw = obj["fallback_recs"] as? [[String: Any]] {
+            fallbackRecs = recsRaw.compactMap { NativeTrackItem(dict: $0) }
         }
         if let rawItems = obj["tracks"] as? [[String: Any]] {
             var parsed: [NativeTrackItem] = []
@@ -398,6 +419,18 @@ final class PlaybackController {
                 cursor = -1
             }
         }
+        applyCurrentVolume()
+    }
+
+    private func applyCurrentVolume() {
+        guard loudnessNormEnabled else {
+            player.volume = 1.0
+            return
+        }
+        let g = currentTrackItem()?.loudnessGain ?? 1.0
+        // Leave slight headroom so boosted tracks and attenuated tracks perceive evenly
+        let vol = Float(min(1.0, max(0.18, 0.80 * g)))
+        player.volume = vol
     }
 
     private func currentTrackItem() -> NativeTrackItem? {
@@ -474,7 +507,19 @@ final class PlaybackController {
         if cursor + 1 < queue.count {
             cursor += 1
             startTrackAtCurrentCursor(forceRecover: false)
-        } else if repeatMode == "all" || manual {
+        } else if repeatMode == "all" {
+            cursor = 0
+            startTrackAtCurrentCursor(forceRecover: false)
+        } else if !fallbackRecs.isEmpty {
+            let addItems = Array(fallbackRecs.prefix(12))
+            fallbackRecs.removeFirst(addItems.count)
+            queue.append(contentsOf: addItems)
+            cursor += 1
+            emitQueueAppended(addItems)
+            startTrackAtCurrentCursor(forceRecover: false)
+        } else if sourcePlaylistId != nil && !fetchingRecs {
+            fetchPlaylistRecommendationsAndContinue(manual: manual)
+        } else if manual {
             cursor = 0
             startTrackAtCurrentCursor(forceRecover: false)
         } else {
@@ -487,6 +532,91 @@ final class PlaybackController {
             publishNowPlayingInfo()
             emitStateEvent("ended")
         }
+    }
+
+    private func emitQueueAppended(_ added: [NativeTrackItem]) {
+        let arr: [[String: Any]] = added.map { tr in
+            var d: [String: Any] = [
+                "title": tr.title,
+                "artist": tr.artist,
+                "duration_ms": tr.durationMs,
+                "cover_url": tr.coverUrl,
+                "ios_media_url": tr.iosMediaUrl,
+                "stream_url": tr.fallbackStreamUrl,
+                "source_url": tr.sourceUrl,
+                "is_liked": tr.isLiked,
+                "loudness_gain": tr.loudnessGain
+            ]
+            if let id = tr.id { d["id"] = id }
+            return d
+        }
+        playerEventHandler?([
+            "type": "queue_appended",
+            "tracks": arr,
+            "cursor": cursor
+        ])
+    }
+
+    private func fetchPlaylistRecommendationsAndContinue(manual: Bool) {
+        guard let plId = sourcePlaylistId else { return }
+        fetchingRecs = true
+        let absUrl = buildAbsoluteUrl("/api/playlists/\(plId)/recommendations?offset=\(queue.count)&limit=10", appendRecover: false)
+        guard let u = URL(string: absUrl) else {
+            fetchingRecs = false
+            return
+        }
+        session.dataTask(with: u) { [weak self] data, _, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.fetchingRecs = false
+                var added: [NativeTrackItem] = []
+                if let data = data,
+                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   let items = obj["items"] as? [[String: Any]] {
+                    let cs = CharacterSet.urlQueryAllowed
+                    for raw in items {
+                        guard let srcUrl = raw["source_url"] as? String, !srcUrl.isEmpty else { continue }
+                        let title = (raw["title"] as? String) ?? "Трек"
+                        let artist = (raw["artist"] as? String) ?? ""
+                        let eu = srcUrl.addingPercentEncoding(withAllowedCharacters: cs) ?? ""
+                        let et = title.addingPercentEncoding(withAllowedCharacters: cs) ?? ""
+                        let ea = artist.addingPercentEncoding(withAllowedCharacters: cs) ?? ""
+                        let extIos = "/api/media/ios-media-external?url=\(eu)&title=\(et)&artist=\(ea)"
+                        let extStream = "/api/media/stream-external?url=\(eu)&title=\(et)&artist=\(ea)"
+                        let d: [String: Any] = [
+                            "title": title,
+                            "artist": artist,
+                            "duration_ms": (raw["duration_ms"] as? NSNumber)?.doubleValue ?? 0,
+                            "cover_url": (raw["thumbnail"] as? String) ?? "",
+                            "ios_media_url": extIos,
+                            "stream_url": extStream,
+                            "source_url": srcUrl,
+                            "is_liked": false
+                        ]
+                        if let ni = NativeTrackItem(dict: d) {
+                            added.append(ni)
+                        }
+                    }
+                }
+                if !added.isEmpty {
+                    self.queue.append(contentsOf: added)
+                    self.cursor += 1
+                    self.emitQueueAppended(added)
+                    self.startTrackAtCurrentCursor(forceRecover: false)
+                } else if manual && !self.queue.isEmpty {
+                    self.cursor = 0
+                    self.startTrackAtCurrentCursor(forceRecover: false)
+                } else {
+                    self.wantPlaying = false
+                    self.curPlaying = false
+                    self.isBuffering = false
+                    self.player.pause()
+                    self.seekTo(seconds: 0)
+                    self.publishNowPlayingInfo()
+                    self.emitStateEvent("ended")
+                }
+            }
+        }.resume()
     }
 
     func prevTrack() {
@@ -537,6 +667,7 @@ final class PlaybackController {
 
         configureAudioSession()
         updateMetadataFromTrack(tr, resetTime: true)
+        applyCurrentVolume()
         emitStateEvent("trackchange")
 
         if !forceRecover, preloadedKey == tr.uniqueKey, let cachedItem = preloadedItem {
@@ -594,6 +725,14 @@ final class PlaybackController {
                 }
                 if let dur = (obj["duration_ms"] as? NSNumber)?.doubleValue, dur > 0, self.curDurationMs <= 0 {
                     self.curDurationMs = dur
+                }
+                if let lg = (obj["loudness_gain"] as? NSNumber)?.doubleValue, lg.isFinite, lg > 0.05 {
+                    if self.cursor >= 0 && self.cursor < self.queue.count && self.queue[self.cursor].uniqueKey == tr.uniqueKey {
+                        self.queue[self.cursor].loudnessGain = lg
+                    }
+                    if self.playbackGeneration == gen {
+                        self.applyCurrentVolume()
+                    }
                 }
                 let finalUrlStr = self.buildAbsoluteUrl(urlStr, appendRecover: false)
                 guard let mediaUrl = URL(string: finalUrlStr) else {

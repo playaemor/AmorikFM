@@ -63,7 +63,7 @@ jobs:
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "2.1.15"
+          $ver = "2.2.0"
           if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $ver = $matches[1] }
           $root = (Get-Location).Path
           $lines = @(
@@ -111,6 +111,12 @@ jobs:
             'Name: "{group}\AmorikFM Web"; Filename: "{app}\AmorikFMServer.exe"',
             'Name: "{group}\{cm:UninstallProgram,AmorikFM}"; Filename: "{uninstallexe}"',
             'Name: "{autodesktop}\AmorikFM"; Filename: "{app}\AmorikFM.exe"; Tasks: desktopicon',
+            '',
+            '[Registry]',
+            'Root: HKCU; Subkey: "Software\Classes\amorikfm"; ValueType: string; ValueName: ""; ValueData: "URL:AmorikFM Protocol"; Flags: uninsdeletekey',
+            'Root: HKCU; Subkey: "Software\Classes\amorikfm"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""',
+            'Root: HKCU; Subkey: "Software\Classes\amorikfm\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\AmorikFM.exe,0"',
+            'Root: HKCU; Subkey: "Software\Classes\amorikfm\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\AmorikFM.exe"" ""%1"""',
             '',
             '[Run]',
             'Filename: "{app}\AmorikFM.exe"; Description: "{cm:LaunchProgram,AmorikFM}"; Flags: nowait postinstall'

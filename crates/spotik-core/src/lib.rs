@@ -36,6 +36,9 @@ pub struct AppState {
     pub settings: RwLock<AppSettings>,
     pub bound_port: RwLock<u16>,
     pub jobs: Mutex<HashMap<String, BatchJob>>,
+    pub shares: Mutex<HashMap<String, serde_json::Value>>,
+    pub pending_deep_link: Mutex<Option<String>>,
+    pub taskbar_tx: RwLock<Option<tokio::sync::watch::Sender<(bool, bool)>>>,
 }
 
 impl AppState {
@@ -52,6 +55,9 @@ impl AppState {
             settings: RwLock::new(settings),
             bound_port: RwLock::new(port),
             jobs: Mutex::new(HashMap::new()),
+            shares: Mutex::new(HashMap::new()),
+            pending_deep_link: Mutex::new(None),
+            taskbar_tx: RwLock::new(None),
         }))
     }
 }

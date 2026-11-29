@@ -178,12 +178,26 @@ pub struct MediaEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InspectResponse {
-    pub kind: String, // "track" | "playlist"
+    pub kind: String, // "track" | "playlist" | "album"
     pub platform: String,
     pub title: String,
     pub author: String,
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub release_year: Option<String>,
     pub items: Vec<MediaEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlbumEntry {
+    pub id: String,
+    pub platform: String,
+    pub title: String,
+    pub artist: String,
+    pub year: Option<String>,
+    pub track_count: i64,
+    pub cover_url: Option<String>,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +229,7 @@ pub struct IosMediaResolved {
     pub mode: String, // "hls" | "stream"
     pub url: String,
     pub duration_ms: i64,
+    pub loudness_gain: f64,
 }
 
 #[derive(Clone)]
@@ -445,11 +460,397 @@ impl MediaService {
         let mut deduped = Vec::new();
         for item in items {
             let key = format!("{}:{}", item.platform, item.source_id);
-            if seen.insert(key) {
+            if !item.is_live && seen.insert(key) {
                 deduped.push(item);
             }
         }
         Ok(deduped)
+    }
+
+    pub async fn search_albums(
+        &self,
+        query: &str,
+        page: usize,
+        limit: usize,
+    ) -> Result<Vec<AlbumEntry>, AppError> {
+        let clean = query.trim();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let page = page.max(1);
+        let limit = limit.clamp(4, 24);
+        let enc: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
+
+        let ya_url = format!(
+            "https://api.music.yandex.net/search?text={enc}&type=album&page={}&pageSize={limit}",
+            page - 1
+        );
+        let it_url = format!(
+            "https://itunes.apple.com/search?term={enc}&entity=album&limit={limit}&offset={}&country=RU",
+            (page - 1) * limit
+        );
+
+        let me_ya = self.clone();
+        let me_it = self.clone();
+        let (ya_res, it_res) = tokio::join!(
+            async move { me_ya.fetch_yandex_json(&ya_url).await },
+            async move {
+                me_it
+                    .http
+                    .get(&it_url)
+                    .header(reqwest::header::USER_AGENT, "AmorikFM/2.2.0")
+                    .send()
+                    .await?
+                    .json::<Value>()
+                    .await
+                    .map_err(AppError::from)
+            }
+        );
+
+        let mut merged: Vec<AlbumEntry> = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let Ok(val) = ya_res {
+            if let Some(arr) = val["result"]["albums"]["results"].as_array() {
+                for a in arr {
+                    let Some(id) = a["id"].as_i64().map(|n| n.to_string()).or_else(|| a["id"].as_str().map(String::from)) else {
+                        continue;
+                    };
+                    let title = clean_nbsp(a["title"].as_str().unwrap_or(""));
+                    if title.is_empty() {
+                        continue;
+                    }
+                    let artist = a["artists"]
+                        .as_array()
+                        .and_then(|arts| {
+                            let names: Vec<String> = arts
+                                .iter()
+                                .filter_map(|x| x["name"].as_str().map(clean_nbsp))
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if names.is_empty() { None } else { Some(names.join(", ")) }
+                        })
+                        .unwrap_or_else(|| "Неизвестный исполнитель".to_string());
+                    let year = a["year"].as_i64().filter(|&y| y > 1900).map(|y| y.to_string());
+                    let cover = a["coverUri"]
+                        .as_str()
+                        .or_else(|| a["ogImage"].as_str())
+                        .map(|u| yandex_cover_url(u, "600x600"));
+                    let track_count = a["trackCount"].as_i64().unwrap_or(0);
+                    let dedup_key = format!("{}|{}", artist.to_lowercase(), title.to_lowercase());
+                    if seen.insert(dedup_key) {
+                        merged.push(AlbumEntry {
+                            id: id.clone(),
+                            platform: "yandex".to_string(),
+                            title,
+                            artist,
+                            year,
+                            track_count,
+                            cover_url: cover,
+                            url: format!("https://music.yandex.ru/album/{id}"),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Ok(val) = it_res {
+            if let Some(arr) = val["results"].as_array() {
+                for a in arr {
+                    let Some(cid) = a["collectionId"].as_i64().map(|n| n.to_string()) else {
+                        continue;
+                    };
+                    let title = clean_nbsp(a["collectionName"].as_str().unwrap_or(""));
+                    let artist = clean_nbsp(a["artistName"].as_str().unwrap_or(""));
+                    if title.is_empty() || artist.is_empty() {
+                        continue;
+                    }
+                    let year = a["releaseDate"]
+                        .as_str()
+                        .and_then(|s| s.get(..4))
+                        .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+                        .map(String::from);
+                    let cover = a["artworkUrl100"]
+                        .as_str()
+                        .map(|u| u.replace("100x100bb", "600x600bb"));
+                    let track_count = a["trackCount"].as_i64().unwrap_or(0);
+                    let coll_url = a["collectionViewUrl"]
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("https://music.apple.com/album/{cid}"));
+                    let dedup_key = format!("{}|{}", artist.to_lowercase(), title.to_lowercase());
+                    if seen.insert(dedup_key) {
+                        merged.push(AlbumEntry {
+                            id: cid,
+                            platform: "apple".to_string(),
+                            title,
+                            artist,
+                            year,
+                            track_count,
+                            cover_url: cover,
+                            url: coll_url,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(merged)
+    }
+
+    async fn inspect_apple_album(&self, raw_url: &str) -> Result<InspectResponse, AppError> {
+        static APPLE_ID_RE: OnceLock<Regex> = OnceLock::new();
+        let re = APPLE_ID_RE.get_or_init(|| Regex::new(r"(?:/id|\bid=|/album/(?:[^/]+/)?)(\d{5,15})").unwrap());
+        let album_id = re
+            .captures(raw_url)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+            .ok_or_else(|| AppError::bad_request("Не найден ID альбома Apple Music / iTunes"))?;
+
+        let mut val: Option<Value> = None;
+        for country in ["RU", "US"] {
+            let api_url = format!("https://itunes.apple.com/lookup?id={album_id}&entity=song&country={country}&limit=200");
+            if let Ok(resp) = self
+                .http
+                .get(&api_url)
+                .header(reqwest::header::USER_AGENT, "AmorikFM/2.2.0")
+                .send()
+                .await
+            {
+                if let Ok(json_v) = resp.json::<Value>().await {
+                    if json_v["results"].as_array().is_some_and(|a| a.len() > 1) {
+                        val = Some(json_v);
+                        break;
+                    }
+                }
+            }
+        }
+        let val = val.ok_or_else(|| AppError::bad_gateway("Альбом не найден в каталоге Apple Music"))?;
+        let results = val["results"].as_array().cloned().unwrap_or_default();
+        let coll = results.iter().find(|r| r["wrapperType"].as_str() == Some("collection"));
+        let album_title = coll
+            .and_then(|c| c["collectionName"].as_str())
+            .map(clean_nbsp)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Альбом".to_string());
+        let album_artist = coll
+            .and_then(|c| c["artistName"].as_str())
+            .map(clean_nbsp)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Исполнитель".to_string());
+        let cover_url = coll
+            .and_then(|c| c["artworkUrl100"].as_str())
+            .map(|u| u.replace("100x100bb", "600x600bb"));
+        let release_year = coll
+            .and_then(|c| c["releaseDate"].as_str())
+            .and_then(|s| s.get(..4))
+            .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+            .map(String::from);
+
+        let mut items = Vec::new();
+        for r in &results {
+            if r["wrapperType"].as_str() != Some("track") {
+                continue;
+            }
+            let title = clean_nbsp(r["trackName"].as_str().unwrap_or(""));
+            if title.is_empty() {
+                continue;
+            }
+            let artist = clean_nbsp(r["artistName"].as_str().unwrap_or(&album_artist));
+            let duration_ms = r["trackTimeMillis"].as_i64().unwrap_or(0);
+            let thumb = r["artworkUrl100"]
+                .as_str()
+                .map(|u| u.replace("100x100bb", "600x600bb"))
+                .or_else(|| cover_url.clone());
+            let tid = r["trackId"].as_i64().map(|n| n.to_string()).unwrap_or_default();
+            items.push(MediaEntry {
+                platform: "spotify_import".to_string(),
+                source_id: tid,
+                source_url: None,
+                source_title: title.clone(),
+                uploader: artist.clone(),
+                title,
+                artist,
+                duration_ms,
+                thumbnail: thumb,
+                spotify_id: None,
+                view_count: 0,
+                description: String::new(),
+                is_live: false,
+            });
+        }
+        if items.is_empty() {
+            return Err(AppError::bad_gateway("В альбоме нет доступных треков"));
+        }
+        Ok(InspectResponse {
+            kind: "album".to_string(),
+            platform: "apple".to_string(),
+            title: album_title,
+            author: album_artist,
+            cover_url,
+            release_year,
+            items,
+        })
+    }
+
+    pub async fn playlist_recommendations(
+        &self,
+        seeds: Vec<(String, String)>,
+        existing_keys: HashSet<String>,
+        existing_urls: HashSet<String>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MediaEntry>, AppError> {
+        let mut artists: Vec<String> = Vec::new();
+        let mut seen_art = HashSet::new();
+        for (art, _) in &seeds {
+            let clean = art.trim();
+            if !clean.is_empty()
+                && clean != "Неизвестный исполнитель"
+                && seen_art.insert(clean.to_lowercase())
+            {
+                artists.push(clean.to_string());
+            }
+        }
+        let queries: Vec<String> = if !artists.is_empty() {
+            let n = artists.len();
+            let mut qlist = Vec::new();
+            let a1 = &artists[offset % n];
+            qlist.push(format!("{a1} official audio"));
+            if n > 1 {
+                let a2 = &artists[(offset + 1) % n];
+                qlist.push(format!("{a2} mix music"));
+            } else if let Some((_, tr_name)) = seeds.get(offset % seeds.len().max(1)) {
+                if !tr_name.trim().is_empty() {
+                    qlist.push(format!("{a1} {tr_name} similar"));
+                }
+            }
+            qlist
+        } else {
+            vec!["top trending music hits official".to_string()]
+        };
+
+        let mut merged = Vec::new();
+        for q in queries {
+            if let Ok(items) = self.search_media(&q, "all", (offset / 3) + 1, 8).await {
+                merged.extend(items);
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for item in merged {
+            if item.is_live {
+                continue;
+            }
+            let tk = format!("{}|{}", item.artist.trim().to_lowercase(), item.title.trim().to_lowercase());
+            if existing_keys.contains(&tk) {
+                continue;
+            }
+            if item.source_url.as_deref().is_some_and(|u| existing_urls.contains(u)) {
+                continue;
+            }
+            let uniq = format!("{}:{}", item.platform, item.source_id);
+            if seen.insert(uniq) {
+                out.push(item);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn resolve_track_loudness_gain(&self, track_id: i64) -> f64 {
+        let Ok(Some(track)) = self.db.get_track(track_id).await else {
+            return 1.0;
+        };
+        if track.loudness_db.is_some() {
+            return track.loudness_gain;
+        }
+        if let Some(ref su) = track.source_url {
+            if is_youtube_url(su) {
+                if let Some(db_val) = crate::native_extract::native_yt_loudness_db(&self.http, su).await {
+                    let _ = self.db.set_track_loudness_db(track_id, db_val).await;
+                    return crate::db::loudness_db_to_gain(Some(db_val));
+                }
+            }
+        }
+        if track.is_cached && self.paths.ffmpeg_bin.is_file() {
+            if let Some(ref af) = track.audio_file {
+                let path = self.paths.audio_dir.join(af);
+                if let Some(db_val) = self.measure_ffmpeg_loudness_db(&path).await {
+                    let _ = self.db.set_track_loudness_db(track_id, db_val).await;
+                    return crate::db::loudness_db_to_gain(Some(db_val));
+                }
+            }
+        }
+        1.0
+    }
+
+    pub async fn resolve_external_loudness_gain(&self, source_url: &str) -> f64 {
+        if is_youtube_url(source_url) {
+            if let Some(db_val) = crate::native_extract::native_yt_loudness_db(&self.http, source_url).await {
+                return crate::db::loudness_db_to_gain(Some(db_val));
+            }
+        }
+        1.0
+    }
+
+    async fn measure_ffmpeg_loudness_db(&self, path: &Path) -> Option<f64> {
+        if !self.paths.ffmpeg_bin.is_file() || !is_nonempty(path) {
+            return None;
+        }
+        static MEAN_VOL_RE: OnceLock<Regex> = OnceLock::new();
+        let re = MEAN_VOL_RE.get_or_init(|| Regex::new(r"mean_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB").unwrap());
+        let mut cmd = tokio::process::Command::new(&self.paths.ffmpeg_bin);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            cmd.args([
+                "-hide_banner",
+                "-t",
+                "45",
+                "-i",
+                &path.to_string_lossy(),
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mean_db: f64 = re.captures(&stderr)?.get(1)?.as_str().parse().ok()?;
+        // Reference -16 dBFS average RMS translates roughly to -14 LUFS loudnessDb
+        Some((mean_db - (-16.0)).clamp(-16.0, 14.0))
+    }
+
+    pub async fn remove_track_video_cache(&self, track_id: i64) -> Result<TrackDto, AppError> {
+        self.remove_track_video_files(track_id);
+        let updated = self
+            .db
+            .update_track_media(
+                track_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(None),
+                None,
+                None,
+            )
+            .await?;
+        updated.ok_or_else(|| AppError::not_found("Трек не найден"))
     }
 
     pub async fn inspect_url(&self, raw_url: &str) -> Result<InspectResponse, AppError> {
@@ -460,6 +861,9 @@ impl MediaService {
         }
         if kind == "spotify_track" || kind == "spotify_playlist" {
             return self.inspect_spotify_embed(clean, kind).await;
+        }
+        if kind == "apple_album" {
+            return self.inspect_apple_album(clean).await;
         }
         if kind.starts_with("yandex_") {
             return self.inspect_yandex_url(clean, kind).await;
@@ -509,8 +913,11 @@ impl MediaService {
                         if !items.is_empty() {
                             let cover = pick_thumbnail(&data, hint)
                                 .or_else(|| items.first().and_then(|i| i.thumbnail.clone()));
+                            let pl_id_str = data["id"].as_str().unwrap_or("");
+                            let is_yt_album = pl_id_str.starts_with("OLAK5uy_")
+                                || clean.contains("OLAK5uy_");
                             return Ok(InspectResponse {
-                                kind: "playlist".to_string(),
+                                kind: if is_yt_album { "album" } else { "playlist" }.to_string(),
                                 platform: hint.to_string(),
                                 title: data["title"]
                                     .as_str()
@@ -522,6 +929,7 @@ impl MediaService {
                                     .unwrap_or("Внешний плейлист")
                                     .to_string(),
                                 cover_url: cover,
+                                release_year: None,
                                 items,
                             });
                         }
@@ -538,6 +946,7 @@ impl MediaService {
                     title: entry.title.clone(),
                     author: entry.artist.clone(),
                     cover_url: entry.thumbnail.clone(),
+                    release_year: None,
                     items: vec![entry],
                 })
             }
@@ -618,6 +1027,7 @@ impl MediaService {
             title,
             author: artist,
             cover_url: None,
+            release_year: None,
             items: vec![entry],
         })
     }
@@ -699,6 +1109,7 @@ impl MediaService {
             title,
             author: artist,
             cover_url,
+            release_year: None,
             items: vec![entry],
         })
     }
@@ -733,6 +1144,7 @@ impl MediaService {
             title,
             author: artist,
             cover_url: None,
+            release_year: None,
             items: vec![entry],
         })
     }
@@ -789,6 +1201,7 @@ impl MediaService {
                 title: title.clone(),
                 author: artist.clone(),
                 cover_url: thumb.clone(),
+                release_year: None,
                 items: vec![MediaEntry {
                     platform: "spotify_import".to_string(),
                     source_id: entity_id.to_string(),
@@ -881,12 +1294,19 @@ impl MediaService {
         indexed.sort_by_key(|(idx, _)| *idx);
         let items: Vec<MediaEntry> = indexed.into_iter().map(|(_, e)| e).collect();
 
+        let release_year = entity["releaseDate"]["isoString"]
+            .as_str()
+            .and_then(|s| s.get(..4))
+            .filter(|y| y.chars().all(|c| c.is_ascii_digit()))
+            .map(String::from);
+
         Ok(InspectResponse {
-            kind: "playlist".to_string(),
+            kind: if entity_type == "album" { "album" } else { "playlist" }.to_string(),
             platform: "spotify_import".to_string(),
             title: pl_title,
             author: pl_author,
             cover_url: cover,
+            release_year,
             items,
         })
     }
@@ -999,6 +1419,7 @@ impl MediaService {
             title: pl_title,
             author: pl_author,
             cover_url,
+            release_year: None,
             items,
         })
     }
@@ -1033,6 +1454,7 @@ impl MediaService {
                     title: entry.title.clone(),
                     author: entry.artist.clone(),
                     cover_url: entry.thumbnail.clone(),
+                    release_year: None,
                     items: vec![entry],
                 })
             }
@@ -1047,6 +1469,17 @@ impl MediaService {
                 let val = self.fetch_yandex_json(&api_url).await?;
                 let res = &val["result"];
                 let title = clean_nbsp(res["title"].as_str().unwrap_or("Альбом Яндекс Музыки"));
+                let release_year = res["year"]
+                    .as_i64()
+                    .filter(|&y| y > 1900)
+                    .map(|y| y.to_string())
+                    .or_else(|| {
+                        res["releaseDate"]
+                            .as_str()
+                            .and_then(|s| s.get(..4))
+                            .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+                            .map(String::from)
+                    });
                 let author = res["artists"]
                     .as_array()
                     .and_then(|a| {
@@ -1078,11 +1511,12 @@ impl MediaService {
                     return Err(AppError::bad_gateway("В альбоме Яндекс Музыки нет доступных треков"));
                 }
                 Ok(InspectResponse {
-                    kind: "playlist".to_string(),
+                    kind: "album".to_string(),
                     platform: "yandex_import".to_string(),
                     title,
                     author,
                     cover_url: cover,
+                    release_year,
                     items,
                 })
             }
@@ -1139,6 +1573,7 @@ impl MediaService {
                     title: artist_name.clone(),
                     author: artist_name,
                     cover_url: cover,
+                    release_year: None,
                     items,
                 })
             }
@@ -1244,6 +1679,7 @@ impl MediaService {
                     title: pl_title,
                     author: pl_author,
                     cover_url: cover,
+                    release_year: None,
                     items,
                 })
             }
@@ -1655,6 +2091,16 @@ impl MediaService {
             if export_music {
                 let _ = self.export_track_file_to_music(&updated, &final_path).await;
             }
+            let cur_settings = self.paths.load_settings();
+            if cur_settings.auto_download_video
+                && !cur_settings.data_saver
+                && !updated.is_video_cached
+                && updated.has_video != Some(false)
+            {
+                if let Ok(vid_updated) = self.cache_track_video(track_id).await {
+                    return Ok(vid_updated);
+                }
+            }
             return Ok(updated);
         }
 
@@ -1814,6 +2260,16 @@ impl MediaService {
 
         if export_music {
             let _ = self.export_track_file_to_music(&updated, &saved).await;
+        }
+        let cur_settings = self.paths.load_settings();
+        if cur_settings.auto_download_video
+            && !cur_settings.data_saver
+            && !updated.is_video_cached
+            && updated.has_video != Some(false)
+        {
+            if let Ok(vid_updated) = self.cache_track_video(track_id).await {
+                return Ok(vid_updated);
+            }
         }
         Ok(updated)
     }
@@ -2538,6 +2994,14 @@ impl MediaService {
             .get_track(track_id)
             .await?
             .ok_or_else(|| AppError::not_found("Трек не найден"))?;
+        let gain_fut = self.resolve_track_loudness_gain(track_id);
+        let gain = if track.loudness_db.is_some() {
+            track.loudness_gain
+        } else {
+            tokio::time::timeout(std::time::Duration::from_millis(900), gain_fut)
+                .await
+                .unwrap_or(track.loudness_gain)
+        };
 
         if !force_recover && track.is_cached {
             if let Some(ref af) = track.audio_file {
@@ -2547,6 +3011,7 @@ impl MediaService {
                         mode: "stream".to_string(),
                         url: format!("/api/tracks/{track_id}/stream"),
                         duration_ms: track.duration_ms,
+                        loudness_gain: gain,
                     });
                 }
             }
@@ -2566,6 +3031,7 @@ impl MediaService {
                 mode: "hls".to_string(),
                 url: format!("/api/tracks/{track_id}/hls.m3u8"),
                 duration_ms: track.duration_ms,
+                loudness_gain: gain,
             });
         }
 
@@ -2580,6 +3046,7 @@ impl MediaService {
         if !force_recover {
             if let Some(source_url) = source_url_opt {
                 if let Some(res) = self.try_extract_ios_audio_for_url(source_url, data_saver).await {
+                    let g2 = self.resolve_track_loudness_gain(track_id).await;
                     match res {
                         crate::native_extract::ScIosAudio::HlsPlaylist(pl) => {
                             self.put_cached_hls(hls_key, pl).await;
@@ -2587,6 +3054,7 @@ impl MediaService {
                                 mode: "hls".to_string(),
                                 url: format!("/api/tracks/{track_id}/hls.m3u8"),
                                 duration_ms: track.duration_ms,
+                                loudness_gain: g2,
                             });
                         }
                         crate::native_extract::ScIosAudio::Progressive(info) => {
@@ -2595,6 +3063,7 @@ impl MediaService {
                                 mode: "stream".to_string(),
                                 url: format!("/api/tracks/{track_id}/stream"),
                                 duration_ms: track.duration_ms,
+                                loudness_gain: g2,
                             });
                         }
                     }
@@ -2614,6 +3083,7 @@ impl MediaService {
                 if let Some(res) = self.try_extract_ios_audio_for_url(alt_url, data_saver).await {
                     self.persist_fallback_track_match(track_id, &track, &alt).await;
                     let dur = if track.duration_ms <= 0 && alt.duration_ms > 0 { alt.duration_ms } else { track.duration_ms };
+                    let g2 = self.resolve_track_loudness_gain(track_id).await;
                     match res {
                         crate::native_extract::ScIosAudio::HlsPlaylist(pl) => {
                             self.put_cached_hls(hls_key, pl).await;
@@ -2621,6 +3091,7 @@ impl MediaService {
                                 mode: "hls".to_string(),
                                 url: format!("/api/tracks/{track_id}/hls.m3u8"),
                                 duration_ms: dur,
+                                loudness_gain: g2,
                             });
                         }
                         crate::native_extract::ScIosAudio::Progressive(info) => {
@@ -2629,6 +3100,7 @@ impl MediaService {
                                 mode: "stream".to_string(),
                                 url: format!("/api/tracks/{track_id}/stream"),
                                 duration_ms: dur,
+                                loudness_gain: g2,
                             });
                         }
                     }
@@ -2641,6 +3113,7 @@ impl MediaService {
             mode: "stream".to_string(),
             url: format!("/api/tracks/{track_id}/stream"),
             duration_ms: track.duration_ms,
+            loudness_gain: gain,
         })
     }
 
@@ -2677,10 +3150,12 @@ impl MediaService {
                 url::form_urlencoded::byte_serialize(title.as_bytes()).collect::<String>(),
                 url::form_urlencoded::byte_serialize(artist.as_bytes()).collect::<String>(),
             );
+            let gain = self.resolve_external_loudness_gain(source_url).await;
             return Ok(IosMediaResolved {
                 mode: "hls".to_string(),
                 url: ext_qs,
                 duration_ms: 0,
+                loudness_gain: gain,
             });
         }
 
@@ -2703,14 +3178,15 @@ impl MediaService {
         if !force_recover {
             if let Some(res) = self.try_extract_ios_audio_for_url(source_url, data_saver).await {
                 let (ext_qs, stream_qs) = try_ext(source_url);
+                let gain = self.resolve_external_loudness_gain(source_url).await;
                 match res {
                     crate::native_extract::ScIosAudio::HlsPlaylist(pl) => {
                         self.put_cached_hls(hls_key, pl).await;
-                        return Ok(IosMediaResolved { mode: "hls".to_string(), url: ext_qs, duration_ms: 0 });
+                        return Ok(IosMediaResolved { mode: "hls".to_string(), url: ext_qs, duration_ms: 0, loudness_gain: gain });
                     }
                     crate::native_extract::ScIosAudio::Progressive(info) => {
                         self.put_cached_remote(format!("audio:{source_url}:{data_saver}"), info).await;
-                        return Ok(IosMediaResolved { mode: "stream".to_string(), url: stream_qs, duration_ms: 0 });
+                        return Ok(IosMediaResolved { mode: "stream".to_string(), url: stream_qs, duration_ms: 0, loudness_gain: gain });
                     }
                 }
             }
@@ -2724,15 +3200,16 @@ impl MediaService {
                 if let Some(ref u) = cand.source_url {
                     if let Some(res) = self.try_extract_ios_audio_for_url(u, data_saver).await {
                         let (ext_qs, stream_qs) = try_ext(u);
+                        let gain = self.resolve_external_loudness_gain(u).await;
                         match res {
                             crate::native_extract::ScIosAudio::HlsPlaylist(pl) => {
                                 self.put_cached_hls(format!("ext:{u}:{data_saver}"), pl.clone()).await;
                                 self.put_cached_hls(hls_key, pl).await;
-                                return Ok(IosMediaResolved { mode: "hls".to_string(), url: ext_qs, duration_ms: cand.duration_ms });
+                                return Ok(IosMediaResolved { mode: "hls".to_string(), url: ext_qs, duration_ms: cand.duration_ms, loudness_gain: gain });
                             }
                             crate::native_extract::ScIosAudio::Progressive(info) => {
                                 self.put_cached_remote(format!("audio:{u}:{data_saver}"), info).await;
-                                return Ok(IosMediaResolved { mode: "stream".to_string(), url: stream_qs, duration_ms: cand.duration_ms });
+                                return Ok(IosMediaResolved { mode: "stream".to_string(), url: stream_qs, duration_ms: cand.duration_ms, loudness_gain: gain });
                             }
                         }
                     }
@@ -2744,10 +3221,12 @@ impl MediaService {
             .resolve_external_audio_stream(source_url, data_saver, title, artist, force_recover)
             .await?;
         let (_, stream_qs) = try_ext(source_url);
+        let gain = self.resolve_external_loudness_gain(source_url).await;
         Ok(IosMediaResolved {
             mode: "stream".to_string(),
             url: stream_qs,
             duration_ms: 0,
+            loudness_gain: gain,
         })
     }
 
@@ -3330,6 +3809,11 @@ pub fn classify_url(url: &str) -> &'static str {
         .find(|(k, _)| k == "list")
         .map(|(_, v)| v.to_string());
 
+    if host.contains("music.apple.com") || host.contains("itunes.apple.com") {
+        if path.contains("/album/") || parsed.query().is_some_and(|q| q.contains("i=")) || host.contains("itunes.apple.com") {
+            return "apple_album";
+        }
+    }
     if host.contains("spotify.com") {
         if path.contains("/playlist/") || path.contains("/album/") || path.contains("/artist/") {
             return "spotify_playlist";
@@ -3917,18 +4401,59 @@ fn pick_feed_query(category: &str, page: usize, seed_artists: &[String]) -> Stri
     match category {
         "for_you" if !seed_artists.is_empty() => {
             let idx = (page - 1) % seed_artists.len();
-            format!("{} music", seed_artists[idx])
+            let art = &seed_artists[idx];
+            match page % 3 {
+                1 => format!("{art} official audio"),
+                2 => format!("{art} type mix similar tracks"),
+                _ => format!("{art} best songs"),
+            }
+        }
+        "new_releases" => {
+            let q = ["new music release 2026 official", "fresh hits 2026 official audio", "новинки музыки 2026 официальный звук", "album single 2026 official"];
+            q[(page - 1) % q.len()].to_string()
         }
         "indie" => {
-            let q = ["indie rock post punk", "sadsvit молчат дома инди", "alternative indie 2025", "dream pop bedroom pop"];
+            let q = ["indie rock post punk official", "sadsvit молчат дома инди", "alternative indie 2025", "dream pop bedroom pop"];
+            q[(page - 1) % q.len()].to_string()
+        }
+        "rock" => {
+            let q = ["alternative rock hits official", "modern rock band official audio", "русский рок классика новинки", "post grunge punk rock"];
+            q[(page - 1) % q.len()].to_string()
+        }
+        "metal" => {
+            let q = ["metalcore melodic metal official", "heavy metal nu metal hits", "symphonic metal official audio", "progressive metal"];
+            q[(page - 1) % q.len()].to_string()
+        }
+        "hiphop" => {
+            let q = ["hip hop trap hits official audio", "rap beats melodic rap 2026", "boom bap chill rap", "atlanta melodic hip hop"];
+            q[(page - 1) % q.len()].to_string()
+        }
+        "rus_rap" => {
+            let q = ["русский рэп новинки 2026", "русский хип хоп official audio", "miyagi скриптoнит atl", "лиричный рэп поп хиты"];
+            q[(page - 1) % q.len()].to_string()
+        }
+        "pop" => {
+            let q = ["pop hits 2026 official audio", "synth pop dance pop hits", "top chart pop vocal", "инди поп хиты"];
+            q[(page - 1) % q.len()].to_string()
+        }
+        "electronic" => {
+            let q = ["electronic edm future bass official", "melodic techno deep house", "drum and bass liquid", "synthwave cyberwave"];
             q[(page - 1) % q.len()].to_string()
         }
         "phonk" => {
-            let q = ["phonk drift house", "electronic bass night drive", "hyperpop glitchcore", "synthwave darkwave"];
+            let q = ["phonk drift house", "electronic bass night drive", "hyperpop glitchcore", "brazilian phonk wave"];
+            q[(page - 1) % q.len()].to_string()
+        }
+        "rnb" => {
+            let q = ["rnb soul vibes official audio", "neo soul smooth rnb", "alternative rnb 2026", "chill rnb night"];
+            q[(page - 1) % q.len()].to_string()
+        }
+        "jazz" => {
+            let q = ["modern jazz nu jazz funk", "smooth saxophone jazz instrumental", "acid jazz soul groove", "city pop jazz fusion"];
             q[(page - 1) % q.len()].to_string()
         }
         "anime" => {
-            let q = ["anime opening ost official", "j-rock sawano hiroyuki", "japanese anime ending song", "vocaloid rock"];
+            let q = ["anime opening ost official", "j-rock sawano hiroyuki", "video game soundtrack epic ost", "vocaloid rock official"];
             q[(page - 1) % q.len()].to_string()
         }
         "rus" => {
@@ -3936,12 +4461,12 @@ fn pick_feed_query(category: &str, page: usize, seed_artists: &[String]) -> Stri
             q[(page - 1) % q.len()].to_string()
         }
         "lofi" => {
-            let q = ["lofi chill beats", "ambient instrumental OST", "late night chillhop", "piano calm soundtrack"];
+            let q = ["lofi chill beats", "ambient instrumental focus", "late night chillhop", "piano calm soundtrack"];
             q[(page - 1) % q.len()].to_string()
         }
         _ => {
             let q = [
-                "trending music hits 2026",
+                "trending music hits 2026 official",
                 "top soundcloud underground music",
                 "popular indie pop rock tracks",
                 "new music official audio",

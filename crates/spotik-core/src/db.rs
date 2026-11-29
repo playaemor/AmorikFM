@@ -66,6 +66,8 @@ pub struct ProfilePlaylist {
     pub author: String,
     pub spotify_id: Option<String>,
     pub is_pinned: bool,
+    pub kind: String,
+    pub release_year: Option<String>,
     pub cover_remote_url: Option<String>,
     pub tracks: Vec<ProfileTrack>,
 }
@@ -78,6 +80,8 @@ impl Default for ProfilePlaylist {
             author: "Вы".to_string(),
             spotify_id: None,
             is_pinned: false,
+            kind: "playlist".to_string(),
+            release_year: None,
             cover_remote_url: None,
             tracks: Vec::new(),
         }
@@ -114,11 +118,22 @@ pub fn utc_now() -> String {
     Utc::now().to_rfc3339()
 }
 
+pub fn loudness_db_to_gain(db: Option<f64>) -> f64 {
+    match db {
+        Some(v) if v.is_finite() => {
+            let g = 10.0_f64.powf((-v).clamp(-15.0, 9.0) / 20.0);
+            (g * 1000.0).round() / 1000.0
+        }
+        _ => 1.0,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackDto {
     pub id: i64,
     pub title: String,
     pub artist: String,
+    pub album: Option<String>,
     pub duration_ms: i64,
     pub source_type: String,
     pub source_url: Option<String>,
@@ -135,6 +150,8 @@ pub struct TrackDto {
     pub stream_url: String,
     pub video_file: Option<String>,
     pub has_video: Option<bool>,
+    pub loudness_db: Option<f64>,
+    pub loudness_gain: f64,
     pub accent_color: Option<String>,
     pub is_explicit: bool,
     pub is_liked: bool,
@@ -173,6 +190,8 @@ pub struct PlaylistDto {
     pub name: String,
     pub description: String,
     pub author: String,
+    pub kind: String,
+    pub release_year: Option<String>,
     pub cover_url: Option<String>,
     pub cover_remote_url: Option<String>,
     pub spotify_id: Option<String>,
@@ -266,6 +285,8 @@ impl Database {
                 name TEXT NOT NULL,
                 description TEXT DEFAULT '',
                 author TEXT DEFAULT 'Вы',
+                kind TEXT DEFAULT 'playlist',
+                release_year TEXT,
                 cover_file TEXT,
                 spotify_id TEXT UNIQUE,
                 is_pinned INTEGER DEFAULT 0,
@@ -327,7 +348,7 @@ impl Database {
             let mut stmt = conn.prepare(
                 "
                 SELECT
-                    p.id, p.name, p.description, p.author, p.cover_file, p.cover_remote_url,
+                    p.id, p.name, p.description, p.author, p.kind, p.release_year, p.cover_file, p.cover_remote_url,
                     p.spotify_id, p.is_pinned, p.created_at,
                     COUNT(t.id) AS track_count,
                     COALESCE(SUM(t.duration_ms), 0) AS total_duration_ms
@@ -346,6 +367,11 @@ impl Database {
                     .as_ref()
                     .map(|f| paths.covers_dir.join(f).is_file())
                     .unwrap_or(false);
+                let kind_raw: Option<String> = row.get("kind").unwrap_or(None);
+                let kind = match kind_raw.as_deref() {
+                    Some("album") => "album".to_string(),
+                    _ => "playlist".to_string(),
+                };
                 Ok(PlaylistDto {
                     id,
                     name: row.get("name")?,
@@ -353,6 +379,8 @@ impl Database {
                     author: row
                         .get::<_, Option<String>>("author")?
                         .unwrap_or_else(|| "Вы".to_string()),
+                    kind,
+                    release_year: row.get("release_year").unwrap_or(None),
                     cover_url: if has_cover {
                         cover_file.map(|f| format!("/api/covers/{f}"))
                     } else {
@@ -408,15 +436,41 @@ impl Database {
         author: String,
         cover_file: Option<String>,
     ) -> Result<PlaylistDto, AppError> {
+        self.create_playlist_with_kind(
+            name,
+            description,
+            author,
+            cover_file,
+            "playlist".to_string(),
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_playlist_with_kind(
+        &self,
+        name: String,
+        description: String,
+        author: String,
+        cover_file: Option<String>,
+        kind: String,
+        release_year: Option<String>,
+    ) -> Result<PlaylistDto, AppError> {
         self.call(move |conn, paths| {
             let now = utc_now();
+            let clean_kind = if kind.trim() == "album" { "album" } else { "playlist" };
+            let clean_year = release_year
+                .map(|y| y.trim().to_string())
+                .filter(|y| !y.is_empty());
             conn.execute(
-                "INSERT INTO playlists (name, description, author, cover_file, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO playlists (name, description, author, cover_file, kind, release_year, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     name.trim(),
                     description.trim(),
                     if author.trim().is_empty() { "Вы" } else { author.trim() },
                     cover_file,
+                    clean_kind,
+                    clean_year,
                     now
                 ],
             )?;
@@ -433,6 +487,19 @@ impl Database {
         name: Option<String>,
         description: Option<String>,
         cover_file: Option<String>,
+    ) -> Result<Option<PlaylistDto>, AppError> {
+        self.update_playlist_full(playlist_id, name, description, cover_file, None, None)
+            .await
+    }
+
+    pub async fn update_playlist_full(
+        &self,
+        playlist_id: i64,
+        name: Option<String>,
+        description: Option<String>,
+        cover_file: Option<String>,
+        kind: Option<String>,
+        author: Option<String>,
     ) -> Result<Option<PlaylistDto>, AppError> {
         self.call(move |conn, paths| {
             if let Some(n) = name {
@@ -451,6 +518,20 @@ impl Database {
                 conn.execute(
                     "UPDATE playlists SET cover_file = ?1 WHERE id = ?2",
                     params![c, playlist_id],
+                )?;
+            }
+            if let Some(k) = kind {
+                let ck = if k.trim() == "album" { "album" } else { "playlist" };
+                conn.execute(
+                    "UPDATE playlists SET kind = ?1 WHERE id = ?2",
+                    params![ck, playlist_id],
+                )?;
+            }
+            if let Some(a) = author {
+                let ca = if a.trim().is_empty() { "Вы" } else { a.trim() };
+                conn.execute(
+                    "UPDATE playlists SET author = ?1 WHERE id = ?2",
+                    params![ca, playlist_id],
                 )?;
             }
             get_playlist_sync(conn, paths, playlist_id)
@@ -1013,6 +1094,49 @@ impl Database {
         .await
     }
 
+    pub async fn set_track_loudness_db(&self, track_id: i64, loudness_db: f64) -> Result<(), AppError> {
+        self.call(move |conn, _| {
+            if loudness_db.is_finite() {
+                conn.execute(
+                    "UPDATE tracks SET loudness_db = ?1 WHERE id = ?2",
+                    params![loudness_db, track_id],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_track_album(&self, track_id: i64, album: Option<String>) -> Result<(), AppError> {
+        self.call(move |conn, _| {
+            let clean = album.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            conn.execute("UPDATE tracks SET album = ?1 WHERE id = ?2", params![clean, track_id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_top_seed_artists(&self, limit: usize) -> Result<Vec<String>, AppError> {
+        self.call(move |conn, _| {
+            let mut stmt = conn.prepare(
+                "
+                SELECT artist,
+                       SUM(play_count * 3 + CASE WHEN is_liked = 1 THEN 5 ELSE 0 END + (listened_ms / 60000) + 1) AS weight
+                FROM tracks
+                WHERE TRIM(artist) != '' AND artist != 'Неизвестный исполнитель'
+                GROUP BY LOWER(artist)
+                ORDER BY weight DESC, MAX(id) DESC
+                LIMIT ?1
+                ",
+            )?;
+            let rows = stmt
+                .query_map([limit.max(1) as i64], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
     pub async fn set_track_source_type(&self, track_id: i64, source_type: String) -> Result<(), AppError> {
         self.call(move |conn, _| {
             let src_url: Option<String> = conn
@@ -1095,10 +1219,11 @@ impl Database {
     ) -> Result<ProfileSnapshot, AppError> {
         self.call(move |conn, paths| {
             let mut pl_stmt = conn.prepare(
-                "SELECT id, name, description, author, cover_remote_url, spotify_id, is_pinned FROM playlists ORDER BY is_pinned DESC, id ASC",
+                "SELECT id, name, description, author, cover_remote_url, spotify_id, is_pinned, kind, release_year FROM playlists ORDER BY is_pinned DESC, id ASC",
             )?;
-            let pl_rows: Vec<(i64, String, String, String, Option<String>, Option<String>, bool)> = pl_stmt
+            let pl_rows: Vec<(i64, String, String, String, Option<String>, Option<String>, bool, String, Option<String>)> = pl_stmt
                 .query_map([], |r| {
+                    let kind_raw: Option<String> = r.get(7).unwrap_or(None);
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -1107,13 +1232,15 @@ impl Database {
                         r.get(4)?,
                         r.get(5)?,
                         r.get::<_, i64>(6)? != 0,
+                        if kind_raw.as_deref() == Some("album") { "album".to_string() } else { "playlist".to_string() },
+                        r.get(8).unwrap_or(None),
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(pl_stmt);
 
             let mut playlists = Vec::new();
-            for (pl_id, name, description, author, cover_remote_url, spotify_id, is_pinned) in pl_rows {
+            for (pl_id, name, description, author, cover_remote_url, spotify_id, is_pinned, kind, release_year) in pl_rows {
                 let mut t_stmt = conn.prepare(
                     "SELECT t.* FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = ?1 ORDER BY pt.position ASC, pt.id ASC",
                 )?;
@@ -1126,6 +1253,8 @@ impl Database {
                     author,
                     spotify_id,
                     is_pinned,
+                    kind,
+                    release_year,
                     cover_remote_url,
                     tracks,
                 });
@@ -1178,7 +1307,7 @@ impl Database {
                     Some(id) => id,
                     None => {
                         conn.execute(
-                            "INSERT INTO playlists (name, description, author, cover_remote_url, spotify_id, is_pinned, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            "INSERT INTO playlists (name, description, author, cover_remote_url, spotify_id, is_pinned, kind, release_year, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                             params![
                                 pl.name,
                                 pl.description,
@@ -1186,6 +1315,8 @@ impl Database {
                                 pl.cover_remote_url,
                                 pl.spotify_id,
                                 if pl.is_pinned { 1i64 } else { 0i64 },
+                                if pl.kind == "album" { "album" } else { "playlist" },
+                                pl.release_year,
                                 now
                             ],
                         )?;
@@ -1327,6 +1458,12 @@ fn ensure_extra_columns(conn: &Connection) -> Result<(), AppError> {
     if !cols.contains("listened_ms") {
         conn.execute("ALTER TABLE tracks ADD COLUMN listened_ms INTEGER DEFAULT 0", [])?;
     }
+    if !cols.contains("loudness_db") {
+        conn.execute("ALTER TABLE tracks ADD COLUMN loudness_db REAL", [])?;
+    }
+    if !cols.contains("album") {
+        conn.execute("ALTER TABLE tracks ADD COLUMN album TEXT", [])?;
+    }
     drop(stmt);
 
     let mut pl_stmt = conn.prepare("PRAGMA table_info(playlists)")?;
@@ -1335,6 +1472,12 @@ fn ensure_extra_columns(conn: &Connection) -> Result<(), AppError> {
         .collect::<Result<HashSet<_>, _>>()?;
     if !pl_cols.contains("cover_remote_url") {
         conn.execute("ALTER TABLE playlists ADD COLUMN cover_remote_url TEXT", [])?;
+    }
+    if !pl_cols.contains("kind") {
+        conn.execute("ALTER TABLE playlists ADD COLUMN kind TEXT DEFAULT 'playlist'", [])?;
+    }
+    if !pl_cols.contains("release_year") {
+        conn.execute("ALTER TABLE playlists ADD COLUMN release_year TEXT", [])?;
     }
     let _ = conn.execute(
         "UPDATE playlists SET description = '' WHERE description LIKE 'Импортировано (%)' OR description LIKE '%(spotify_import)%'",
@@ -1493,11 +1636,14 @@ fn row_to_track(row: &Row<'_>, paths: &AppPaths, position: Option<i64>) -> Track
     let lyrics_synced: Option<String> = row.get("lyrics_synced").unwrap_or(None);
     let has_lyrics = lyrics_plain.as_deref().is_some_and(|s| !s.trim().is_empty())
         || lyrics_synced.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let loudness_db: Option<f64> = row.get("loudness_db").unwrap_or(None);
+    let loudness_gain = loudness_db_to_gain(loudness_db);
 
     TrackDto {
         id,
         title: row.get("title").unwrap_or_default(),
         artist: row.get("artist").unwrap_or_default(),
+        album: row.get("album").unwrap_or(None),
         duration_ms: row.get::<_, Option<i64>>("duration_ms").unwrap_or(None).unwrap_or(0),
         source_type,
         source_url,
@@ -1518,6 +1664,8 @@ fn row_to_track(row: &Row<'_>, paths: &AppPaths, position: Option<i64>) -> Track
         stream_url: format!("/api/tracks/{id}/stream"),
         video_file: valid_video,
         has_video: has_video.map(|v| v != 0),
+        loudness_db,
+        loudness_gain,
         accent_color: row.get("accent_color").unwrap_or(None),
         is_explicit: row.get::<_, Option<i64>>("is_explicit").unwrap_or(None).unwrap_or(0) != 0,
         is_liked: row.get::<_, Option<i64>>("is_liked").unwrap_or(None).unwrap_or(0) != 0,
@@ -1549,7 +1697,7 @@ fn get_playlist_sync(
 ) -> Result<Option<PlaylistDto>, AppError> {
     let base: Option<PlaylistDto> = conn
         .query_row(
-            "SELECT id, name, description, author, cover_file, cover_remote_url, spotify_id, is_pinned, created_at FROM playlists WHERE id = ?1",
+            "SELECT id, name, description, author, kind, release_year, cover_file, cover_remote_url, spotify_id, is_pinned, created_at FROM playlists WHERE id = ?1",
             [playlist_id],
             |r| {
                 let cover_file: Option<String> = r.get("cover_file")?;
@@ -1558,11 +1706,19 @@ fn get_playlist_sync(
                     .as_ref()
                     .map(|f| paths.covers_dir.join(f).is_file())
                     .unwrap_or(false);
+                let kind_raw: Option<String> = r.get("kind").unwrap_or(None);
+                let kind = if kind_raw.as_deref() == Some("album") {
+                    "album".to_string()
+                } else {
+                    "playlist".to_string()
+                };
                 Ok(PlaylistDto {
                     id: r.get("id")?,
                     name: r.get("name")?,
                     description: r.get::<_, Option<String>>("description")?.unwrap_or_default(),
                     author: r.get::<_, Option<String>>("author")?.unwrap_or_else(|| "Вы".to_string()),
+                    kind,
+                    release_year: r.get("release_year").unwrap_or(None),
                     cover_url: if has_cover {
                         cover_file.map(|f| format!("/api/covers/{f}"))
                     } else {

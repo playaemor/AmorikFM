@@ -161,9 +161,27 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    private fun dispatchDeepLinkIntent(intent: Intent?) {
+        val data = intent?.dataString?.trim() ?: return
+        if (!data.startsWith("amorikfm://", ignoreCase = true)) return
+        intent.data = null
+        LocalHttpServer.pendingDeepLink = data
+        if (::webView.isInitialized) {
+            val quoted = JSONObject.quote(data)
+            runOnUiThread {
+                webView.evaluateJavascript("window.__amorikOnDeepLink && window.__amorikOnDeepLink($quoted);", null)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchDeepLinkIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
-        AmorikApplication.apkInstallHandler = { apkFile -> installApkFile(apkFile) }
         AmorikApplication.apkInstallHandler = { apkFile -> installApkFile(apkFile) }
         PlaybackService.commandHandler = { cmd, arg ->
             runOnUiThread {
@@ -171,6 +189,7 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript("window.__amorikNativeCmd && window.__amorikNativeCmd('$safeCmd', $arg);", null)
             }
         }
+        dispatchDeepLinkIntent(intent)
         webView.evaluateJavascript("window.__amorikOnResume && window.__amorikOnResume();", null)
     }
 

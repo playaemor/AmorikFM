@@ -15,6 +15,18 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         win.rootViewController = vc
         win.makeKeyAndVisible()
         window = win
+        if let launchUrl = launchOptions?[.url] as? URL {
+            vc.handleDeepLink(launchUrl.absoluteString)
+        }
+        return true
+    }
+
+    func application(
+        _ app: UIApplication,
+        open url: URL,
+        options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+    ) -> Bool {
+        rootWebVC?.handleDeepLink(url.absoluteString)
         return true
     }
 

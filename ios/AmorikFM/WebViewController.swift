@@ -52,7 +52,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
 
         let savedState = PlaybackController.savedPlaybackStateJson()
         let jsLiteral = encodeJsString(savedState)
-        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.16"
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.0"
         let appVerLiteral = encodeJsString(appVer)
         let bridgeJs = """
         (function() {
@@ -227,6 +227,28 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         }
     }
 
+    private var pendingDeepLink: String?
+
+    func handleDeepLink(_ urlString: String) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("amorikfm://") else { return }
+        pendingDeepLink = trimmed
+        dispatchPendingDeepLinkIfReady()
+    }
+
+    private func dispatchPendingDeepLinkIfReady() {
+        guard let link = pendingDeepLink, let wv = webView else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: [link]),
+              let arrJson = String(data: data, encoding: .utf8) else { return }
+        DispatchQueue.main.async { [weak self] in
+            wv.evaluateJavaScript("if (typeof window.__amorikOnDeepLink === 'function') { window.__amorikOnDeepLink(\(arrJson)[0]); 'ok'; } else { 'wait'; }") { res, _ in
+                if (res as? String) == "ok" {
+                    self?.pendingDeepLink = nil
+                }
+            }
+        }
+    }
+
     func handleAppTerminate() {
         let sem = DispatchSemaphore(value: 0)
         if Thread.isMainThread {
@@ -272,6 +294,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         webView.scrollView.minimumZoomScale = 1.0
         webView.scrollView.maximumZoomScale = 1.0
         webView.scrollView.pinchGestureRecognizer?.isEnabled = false
+        dispatchPendingDeepLinkIfReady()
         guard let wrap = loaderWrap, !wrap.isHidden else { return }
         UIView.animate(withDuration: 0.18, animations: {
             wrap.alpha = 0

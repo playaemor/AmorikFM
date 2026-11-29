@@ -559,6 +559,7 @@ pub async fn native_yt_inspect(
 ) -> Result<InspectResponse, AppError> {
     if !is_single_hint {
         if let Some(list_id) = extract_youtube_playlist_id(raw_url) {
+            let is_yt_album = list_id.starts_with("OLAK5uy_") || list_id.starts_with("VLOLAK5uy_");
             let browse_id = if list_id.starts_with("VL") {
                 list_id
             } else {
@@ -631,11 +632,12 @@ pub async fn native_yt_inspect(
             if !items.is_empty() {
                 let cover = items.first().and_then(|i| i.thumbnail.clone());
                 return Ok(InspectResponse {
-                    kind: "playlist".to_string(),
+                    kind: if is_yt_album { "album".to_string() } else { "playlist".to_string() },
                     platform: "youtube".to_string(),
                     title: pl_title,
                     author: pl_author,
                     cover_url: cover,
+                    release_year: None,
                     items,
                 });
             }
@@ -691,8 +693,22 @@ pub async fn native_yt_inspect(
         title,
         author: artist,
         cover_url: Some(thumb),
+        release_year: None,
         items: vec![entry],
     })
+}
+
+pub fn yt_loudness_from_json(data: &Value) -> Option<f64> {
+    data["playerConfig"]["audioConfig"]["loudnessDb"]
+        .as_f64()
+        .or_else(|| data["playerConfig"]["audioConfig"]["perceptualLoudnessDb"].as_f64())
+        .filter(|v| v.is_finite())
+}
+
+pub async fn native_yt_loudness_db(http: &Client, raw_url: &str) -> Option<f64> {
+    let vid = extract_youtube_video_id(raw_url)?;
+    let (data, _) = yt_player_json(http, &vid).await.ok()?;
+    yt_loudness_from_json(&data)
 }
 
 fn pick_best_audio_format<'a>(
@@ -1154,6 +1170,7 @@ pub async fn native_sc_inspect(http: &Client, raw_url: &str) -> Result<InspectRe
             title: val["title"].as_str().unwrap_or("SoundCloud Плейлист").to_string(),
             author: val["user"]["username"].as_str().unwrap_or("SoundCloud").to_string(),
             cover_url: cover,
+            release_year: None,
             items,
         });
     }
@@ -1166,6 +1183,7 @@ pub async fn native_sc_inspect(http: &Client, raw_url: &str) -> Result<InspectRe
         title: entry.title.clone(),
         author: entry.artist.clone(),
         cover_url: entry.thumbnail.clone(),
+        release_year: None,
         items: vec![entry],
     })
 }
