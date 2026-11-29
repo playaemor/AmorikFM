@@ -143,6 +143,8 @@ const state = {
     wantPlaying: false,
     nativeCurrentTime: 0,
     nativeDuration: 0,
+    nativeSyncPerfMs: 0,
+    nativeBuffering: false,
     _nativeWinStart: 0,
     _nativeWinEnd: 0,
     _videoBgTimer: null,
@@ -662,7 +664,13 @@ let lastNativeSyncMs = 0;
 
 function getAudioCurrentTime() {
   if (useNativeIosAudio()) {
-    return Number(state.player.nativeCurrentTime || 0);
+    let base = Number(state.player.nativeCurrentTime || 0);
+    if (state.player.playing && !state.player.nativeBuffering && state.player.nativeSyncPerfMs > 0) {
+      const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      const elapsed = Math.max(0, (nowMs - state.player.nativeSyncPerfMs) / 1000);
+      base += Math.min(elapsed, 0.3);
+    }
+    return base;
   }
   const a = els.audioPlayer;
   return (a && Number.isFinite(a.currentTime)) ? a.currentTime : 0;
@@ -684,6 +692,7 @@ function setAudioSeekSec(targetSec) {
   const safe = Math.max(0, Number.isFinite(targetSec) ? targetSec : 0);
   if (useNativeIosAudio()) {
     state.player.nativeCurrentTime = safe;
+    state.player.nativeSyncPerfMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     try {
       window.AmorikNative.nativeCommand('seek', Math.round(safe * 1000));
     } catch {}
@@ -948,6 +957,8 @@ window.__amorikNativeAudioEvent = (raw) => {
   const curSec = Math.max(0, Number(ev.current_time || 0));
   const durSec = Math.max(0, Number(ev.duration || 0)) || ((tr && tr.duration_ms) || 0) / 1000;
   state.player.nativeCurrentTime = curSec;
+  state.player.nativeSyncPerfMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  state.player.nativeBuffering = !!ev.buffering;
   if (durSec > 0) state.player.nativeDuration = durSec;
   state.player.wantPlaying = !!ev.want_playing;
   state.player.playing = !!ev.playing;
@@ -1676,6 +1687,8 @@ function playCurrentCursor(forceRecover = false) {
   if (useNativeIosAudio()) {
     state.player.nativeCurrentTime = 0;
     state.player.nativeDuration = (tr.duration_ms || 0) / 1000;
+    state.player.nativeSyncPerfMs = 0;
+    state.player.nativeBuffering = true;
     try {
       window.AmorikNative.nativePlayQueue(JSON.stringify(buildNativeQueuePayload({ force_recover: !!forceRecover })));
     } catch {}
@@ -4144,7 +4157,6 @@ function bindLyricsSeekClicks(container) {
 }
 
 let lyricsAnimRaf = 0;
-let lyricsLastTouchTick = 0;
 
 function stopLyricsAnimationLoop() {
   if (lyricsAnimRaf) {
@@ -4155,7 +4167,7 @@ function stopLyricsAnimationLoop() {
 
 function startLyricsAnimationLoop() {
   stopLyricsAnimationLoop();
-  const step = (ts) => {
+  const step = () => {
     const modalOpen = Boolean($('lyricsModalBox') && els.modalBackdrop && !els.modalBackdrop.classList.contains('hidden'));
     const stageOpen = Boolean(state.activeView === 'lyrics' && $('mainLyricsBox'));
     const mobileOpen = Boolean(state.lyrics.mobileOpen && els.mobileLyricsPanel && !els.mobileLyricsPanel.classList.contains('hidden') && els.mobilePlayerSheet && !els.mobilePlayerSheet.classList.contains('hidden'));
@@ -4163,12 +4175,8 @@ function startLyricsAnimationLoop() {
       lyricsAnimRaf = 0;
       return;
     }
-    const isTouch = document.documentElement.classList.contains('is-touch-device') || window.innerWidth <= 768;
-    if (!isTouch || (ts - lyricsLastTouchTick >= 55)) {
-      lyricsLastTouchTick = ts;
-      if (state.lyrics.parsedLines && state.lyrics.parsedLines.length) {
-        updateSyncedLyricsHighlight(getAudioCurrentTime());
-      }
+    if (state.lyrics.parsedLines && state.lyrics.parsedLines.length) {
+      updateSyncedLyricsHighlight(getAudioCurrentTime());
     }
     lyricsAnimRaf = requestAnimationFrame(step);
   };
@@ -4233,7 +4241,11 @@ function updateSyncedLyricsHighlight(rawAudioSec, forceCenter = false) {
         if (idx !== activeIdx) {
           el.querySelectorAll('.lyric-word').forEach((w) => {
             w.classList.remove('filling', 'lit');
-            w.style.setProperty('--wp', idx < activeIdx ? '100%' : '0%');
+            const wp = idx < activeIdx ? '100%' : '0%';
+            if (w._lastWp !== wp) {
+              w._lastWp = wp;
+              w.style.setProperty('--wp', wp);
+            }
           });
         }
       });
@@ -4250,9 +4262,15 @@ function updateSyncedLyricsHighlight(rawAudioSec, forceCenter = false) {
           const ws = Number(w.dataset.ws);
           const we = Number(w.dataset.we);
           const pct = currentSec >= we ? 100 : (currentSec <= ws ? 0 : (((currentSec - ws) / Math.max(0.08, we - ws)) * 100));
-          w.style.setProperty('--wp', `${pct.toFixed(1)}%`);
-          w.classList.toggle('lit', pct >= 99.5);
-          w.classList.toggle('filling', pct > 0 && pct < 99.5);
+          const nextLit = pct >= 99.5;
+          const nextFill = pct > 0 && pct < 99.5;
+          const wpStr = nextFill ? `${pct.toFixed(2)}%` : (nextLit ? '100%' : '0%');
+          if (w._lastWp !== wpStr) {
+            w._lastWp = wpStr;
+            w.style.setProperty('--wp', wpStr);
+          }
+          w.classList.toggle('lit', nextLit);
+          w.classList.toggle('filling', nextFill);
         });
       }
     }

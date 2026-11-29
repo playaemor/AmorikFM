@@ -2267,21 +2267,22 @@ body.perf-mode .lyrics-modal-box {
 }
 .lyric-word {
   display: inline;
-  transition: filter 0.14s ease;
 }
 .lyrics-line.active .lyric-word {
+  color: color-mix(in srgb, var(--text-primary) 64%, transparent);
+}
+.lyrics-line.active .lyric-word.lit {
+  color: var(--accent);
+}
+.lyrics-line.active .lyric-word.filling {
   background-image: linear-gradient(
     90deg,
-    var(--accent) var(--wp, 0%),
-    color-mix(in srgb, var(--text-primary) 72%, transparent) var(--wp, 0%)
+    var(--accent) max(0%, calc(var(--wp, 0%) - 6%)),
+    color-mix(in srgb, var(--text-primary) 64%, transparent) min(100%, calc(var(--wp, 0%) + 6%))
   );
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
-}
-.lyrics-line.active .lyric-word.filling,
-.lyrics-line.active .lyric-word.lit {
-  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--accent) 55%, transparent));
 }
 .lyrics-plain {
   white-space: pre-wrap;

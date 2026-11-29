@@ -29,8 +29,8 @@ targets:
           - $(inherited)
           - -lamorik_ios
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "2.1.16"
-        CURRENT_PROJECT_VERSION: "18"
+        MARKETING_VERSION: "2.1.17"
+        CURRENT_PROJECT_VERSION: "19"
     dependencies:
       - sdk: WebKit.framework
       - sdk: AVFoundation.framework

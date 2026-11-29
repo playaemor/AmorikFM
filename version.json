@@ -5,10 +5,10 @@
   "release_url": "https://github.com/playaemor/AmorikFM/releases/tag/v2.1.15",
   "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.15/AmorikFM_Setup.exe",
   "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.15/AmorikFM.apk",
-  "ios_version": "2.1.16",
-  "ios_version_code": 18,
-  "ios_tag": "ios-v2.1.16",
-  "ios_ipa_url": "https://github.com/playaemor/AmorikFM/releases/download/ios-v2.1.16/AmorikFM.ipa",
+  "ios_version": "2.1.17",
+  "ios_version_code": 19,
+  "ios_tag": "ios-v2.1.17",
+  "ios_ipa_url": "https://github.com/playaemor/AmorikFM/releases/download/ios-v2.1.17/AmorikFM.ipa",
   "notes": "AmorikFM v2.1.15:\n• Исправлено воспроизведение треков на iPhone (iOS) и при отсутствии yt-dlp: обновлён встроенный экстрактор YouTube (VisionOS + visitorData), починен разбор потоков SoundCloud (HLS M4A / MP3) и нормализован заголовок MP4 (ftypiso6) для Apple AVPlayer.\n• Полностью отключено случайное приближение и отдаление (pinch-to-zoom и double-tap) внутри приложения на iPhone и iPad.\n• Включает все возможности v2.1.14 для ПК, Android и iOS.",
-  "ios_notes": "AmorikFM для iPhone / iPad (ios-v2.1.16):\n• Нативный аудиодвижок iOS (AVPlayer): мгновенное переключение любых треков в списке (включая ранее не запускавшиеся) и стабильное переключение/автопереход в фоне и с экрана блокировки.\n• Ускоренная загрузка и запуск: переход на нативный HLS-стриминг (.m3u8) для YouTube и SoundCloud без ожидания полной загрузки сегментов, прогрев экстракторов при запуске и предзагрузка следующего трека.\n• Убрана проверка и кнопки встроенных обновлений на iOS (обновление устанавливается через ПК и Sideloadly)."
+  "ios_notes": "AmorikFM для iPhone / iPad (ios-v2.1.17):\n• Плавное закрашивание текста песен на iPhone: покадровая 60–120 FPS интерполяция времени воспроизведения и мягкий градиент закрашивания слов без рывков.\n• Включает все исправления ios-v2.1.16 (нативный AVPlayer, быстрый старт HLS и скрытие встроенных обновлений на iOS)."
 }

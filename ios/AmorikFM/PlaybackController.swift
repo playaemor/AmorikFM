@@ -197,7 +197,7 @@ final class PlaybackController {
             }
         }
 
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        let interval = CMTime(seconds: 0.15, preferredTimescale: 600)
         periodicTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             guard let self = self else { return }
             let sec = CMTimeGetSeconds(time)
