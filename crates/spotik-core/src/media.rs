@@ -210,6 +210,13 @@ pub enum StreamTarget {
     Remote(RemoteStreamInfo),
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct IosMediaResolved {
+    pub mode: String, // "hls" | "stream"
+    pub url: String,
+    pub duration_ms: i64,
+}
+
 #[derive(Clone)]
 pub struct MediaService {
     paths: AppPaths,
@@ -218,6 +225,7 @@ pub struct MediaService {
     pub stream_http: Client,
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     stream_cache: Arc<Mutex<HashMap<String, RemoteStreamInfo>>>,
+    hls_cache: Arc<Mutex<HashMap<String, (String, std::time::Instant)>>>,
     failed_clients: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -241,6 +249,7 @@ impl MediaService {
             stream_http,
             locks: Arc::new(Mutex::new(HashMap::new())),
             stream_cache: Arc::new(Mutex::new(HashMap::new())),
+            hls_cache: Arc::new(Mutex::new(HashMap::new())),
             failed_clients: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -2302,6 +2311,36 @@ impl MediaService {
         }
     }
 
+    async fn persist_fallback_track_match(&self, track_id: i64, track: &TrackDto, alt: &MediaEntry) {
+        let Some(ref alt_url) = alt.source_url else {
+            return;
+        };
+        if alt.platform != "youtube" {
+            self.remove_track_video_files(track_id);
+        }
+        let cover_name = if track.cover_url.is_none() {
+            self.download_cover_hashed(alt.thumbnail.as_deref()).await
+        } else {
+            None
+        };
+        let _ = self
+            .db
+            .update_track_media(
+                track_id,
+                Some(alt_url.clone()),
+                Some(alt.source_id.clone()),
+                Some(alt.source_title.clone()),
+                cover_name,
+                None,
+                None,
+                if alt.platform != "youtube" { Some(None) } else { None },
+                if alt.platform != "youtube" { Some(None) } else { None },
+                if track.duration_ms <= 0 && alt.duration_ms > 0 { Some(alt.duration_ms) } else { None },
+            )
+            .await;
+        let _ = self.db.set_track_source_type(track_id, alt.platform.clone()).await;
+    }
+
     async fn resolve_working_fallback(
         &self,
         track_id: i64,
@@ -2317,30 +2356,7 @@ impl MediaService {
                 continue;
             };
             if let Ok(target) = self.extract_audio_remote(alt_url, data_saver).await {
-                if alt.platform != "youtube" {
-                    self.remove_track_video_files(track_id);
-                }
-                let cover_name = if track.cover_url.is_none() {
-                    self.download_cover_hashed(alt.thumbnail.as_deref()).await
-                } else {
-                    None
-                };
-                let _ = self
-                    .db
-                    .update_track_media(
-                        track_id,
-                        Some(alt_url.clone()),
-                        Some(alt.source_id.clone()),
-                        Some(alt.source_title.clone()),
-                        cover_name,
-                        None,
-                        None,
-                        if alt.platform != "youtube" { Some(None) } else { None },
-                        if alt.platform != "youtube" { Some(None) } else { None },
-                        if track.duration_ms <= 0 && alt.duration_ms > 0 { Some(alt.duration_ms) } else { None },
-                    )
-                    .await;
-                let _ = self.db.set_track_source_type(track_id, alt.platform.clone()).await;
+                self.persist_fallback_track_match(track_id, track, &alt).await;
                 return Some((alt, target));
             }
         }
@@ -2357,30 +2373,51 @@ impl MediaService {
         let base_q = format!("{artist} - {title}").trim_matches(|c| c == ' ' || c == '-').to_string();
         let alt_q = format!("{artist} {title} audio").trim().to_string();
         let sc_q = format!("{artist} {title}").trim().to_string();
+        let bad_was_yt = bad_url.map(is_youtube_url).unwrap_or(false);
 
-        let (yt1, yt2, sc1) = tokio::join!(
-            self.search_media(&base_q, "youtube", 1, 5),
-            self.search_media(&alt_q, "youtube", 1, 4),
-            self.search_media(&sc_q, "soundcloud", 1, 4)
-        );
         let mut seen: HashSet<String> = HashSet::new();
         if let Some(b) = bad_url {
             seen.insert(b.to_string());
         }
         let mut yt_cands = Vec::new();
         let mut sc_cands = Vec::new();
-        for res in [yt1, yt2, sc1] {
-            if let Ok(list) = res {
-                for item in list {
-                    if item.is_live {
-                        continue;
+
+        if let Ok(list) = self.search_media(&base_q, "youtube", 1, 5).await {
+            for item in list {
+                if item.is_live {
+                    continue;
+                }
+                if let Some(ref u) = item.source_url {
+                    if !u.is_empty() && seen.insert(u.clone()) {
+                        yt_cands.push(item);
                     }
-                    if let Some(ref u) = item.source_url {
-                        if seen.insert(u.clone()) {
-                            if item.platform == "soundcloud" {
-                                sc_cands.push(item);
-                            } else {
-                                yt_cands.push(item);
+                }
+            }
+        }
+
+        let best_yt_score = yt_cands
+            .iter()
+            .map(|c| score_candidate(artist, title, expected_ms, c))
+            .fold(0.0_f64, f64::max);
+
+        if bad_was_yt || best_yt_score < 0.58 || yt_cands.is_empty() {
+            let (yt2, sc1) = tokio::join!(
+                self.search_media(&alt_q, "youtube", 1, 4),
+                self.search_media(&sc_q, "soundcloud", 1, 4)
+            );
+            for res in [yt2, sc1] {
+                if let Ok(list) = res {
+                    for item in list {
+                        if item.is_live {
+                            continue;
+                        }
+                        if let Some(ref u) = item.source_url {
+                            if !u.is_empty() && seen.insert(u.clone()) {
+                                if item.platform == "soundcloud" {
+                                    sc_cands.push(item);
+                                } else {
+                                    yt_cands.push(item);
+                                }
                             }
                         }
                     }
@@ -2396,7 +2433,6 @@ impl MediaService {
                 .total_cmp(&score_candidate(artist, title, expected_ms, a))
         });
 
-        let bad_was_yt = bad_url.map(is_youtube_url).unwrap_or(false);
         let mut out = Vec::with_capacity(yt_cands.len() + sc_cands.len());
         let max_n = yt_cands.len().max(sc_cands.len());
         for i in 0..max_n {
@@ -2445,6 +2481,293 @@ impl MediaService {
             fc.clear();
         }
         fc.insert(key.to_string());
+    }
+
+    async fn get_cached_hls(&self, key: &str) -> Option<String> {
+        let mut guard = self.hls_cache.lock().await;
+        if let Some((pl, ts)) = guard.get(key) {
+            if ts.elapsed() < std::time::Duration::from_secs(15 * 60) {
+                return Some(pl.clone());
+            }
+        }
+        guard.remove(key);
+        None
+    }
+
+    async fn put_cached_hls(&self, key: String, playlist: String) {
+        let mut guard = self.hls_cache.lock().await;
+        if guard.len() > 150 {
+            guard.retain(|_, (_, ts)| ts.elapsed() < std::time::Duration::from_secs(15 * 60));
+        }
+        guard.insert(key, (playlist, std::time::Instant::now()));
+    }
+
+    async fn invalidate_cached_hls(&self, key: &str) {
+        let mut guard = self.hls_cache.lock().await;
+        guard.remove(key);
+    }
+
+    async fn try_extract_ios_audio_for_url(
+        &self,
+        source_url: &str,
+        data_saver: bool,
+    ) -> Option<crate::native_extract::ScIosAudio> {
+        if is_youtube_url(source_url) {
+            if let Ok(pl) = crate::native_extract::native_yt_extract_hls_audio(&self.http, source_url, data_saver).await {
+                return Some(crate::native_extract::ScIosAudio::HlsPlaylist(pl));
+            }
+            return None;
+        }
+        if source_url.to_lowercase().contains("soundcloud.com") {
+            if let Ok(res) = crate::native_extract::native_sc_extract_ios_hls_or_progressive(&self.http, source_url).await {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    pub async fn resolve_ios_track_playback(
+        &self,
+        track_id: i64,
+        auto_download: bool,
+        data_saver: bool,
+        force_recover: bool,
+    ) -> Result<IosMediaResolved, AppError> {
+        let track = self
+            .db
+            .get_track(track_id)
+            .await?
+            .ok_or_else(|| AppError::not_found("Трек не найден"))?;
+
+        if !force_recover && track.is_cached {
+            if let Some(ref af) = track.audio_file {
+                let p = self.paths.audio_dir.join(af);
+                if is_nonempty(&p) {
+                    return Ok(IosMediaResolved {
+                        mode: "stream".to_string(),
+                        url: format!("/api/tracks/{track_id}/stream"),
+                        duration_ms: track.duration_ms,
+                    });
+                }
+            }
+        }
+
+        let hls_key = format!("track:{track_id}:{data_saver}");
+        if force_recover {
+            self.invalidate_cached_hls(&hls_key).await;
+            if let Some(ref su) = track.source_url {
+                self.invalidate_cached_remote(&format!("audio:{su}:{data_saver}")).await;
+                if let Some(vid) = crate::native_extract::extract_youtube_video_id(su) {
+                    crate::native_extract::yt_invalidate_player_cache(&vid).await;
+                }
+            }
+        } else if self.get_cached_hls(&hls_key).await.is_some() {
+            return Ok(IosMediaResolved {
+                mode: "hls".to_string(),
+                url: format!("/api/tracks/{track_id}/hls.m3u8"),
+                duration_ms: track.duration_ms,
+            });
+        }
+
+        if auto_download && !force_recover && !track.is_cached {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let _ = me.cache_track_audio(track_id).await;
+            });
+        }
+
+        let source_url_opt = track.source_url.as_deref().filter(|u| is_streamable_source_url(u));
+        if !force_recover {
+            if let Some(source_url) = source_url_opt {
+                if let Some(res) = self.try_extract_ios_audio_for_url(source_url, data_saver).await {
+                    match res {
+                        crate::native_extract::ScIosAudio::HlsPlaylist(pl) => {
+                            self.put_cached_hls(hls_key, pl).await;
+                            return Ok(IosMediaResolved {
+                                mode: "hls".to_string(),
+                                url: format!("/api/tracks/{track_id}/hls.m3u8"),
+                                duration_ms: track.duration_ms,
+                            });
+                        }
+                        crate::native_extract::ScIosAudio::Progressive(info) => {
+                            self.put_cached_remote(format!("audio:{source_url}:{data_saver}"), info).await;
+                            return Ok(IosMediaResolved {
+                                mode: "stream".to_string(),
+                                url: format!("/api/tracks/{track_id}/stream"),
+                                duration_ms: track.duration_ms,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if force_recover || source_url_opt.is_none() || source_url_opt.is_some_and(|u| is_youtube_url(u) || u.to_lowercase().contains("soundcloud.com")) {
+            let bad = if force_recover || source_url_opt.is_some() { track.source_url.as_deref() } else { None };
+            let cands = self
+                .collect_fallback_candidates(&track.artist, &track.title, track.duration_ms, bad)
+                .await;
+            for alt in cands.into_iter().take(5) {
+                let Some(ref alt_url) = alt.source_url else {
+                    continue;
+                };
+                if let Some(res) = self.try_extract_ios_audio_for_url(alt_url, data_saver).await {
+                    self.persist_fallback_track_match(track_id, &track, &alt).await;
+                    let dur = if track.duration_ms <= 0 && alt.duration_ms > 0 { alt.duration_ms } else { track.duration_ms };
+                    match res {
+                        crate::native_extract::ScIosAudio::HlsPlaylist(pl) => {
+                            self.put_cached_hls(hls_key, pl).await;
+                            return Ok(IosMediaResolved {
+                                mode: "hls".to_string(),
+                                url: format!("/api/tracks/{track_id}/hls.m3u8"),
+                                duration_ms: dur,
+                            });
+                        }
+                        crate::native_extract::ScIosAudio::Progressive(info) => {
+                            self.put_cached_remote(format!("audio:{alt_url}:{data_saver}"), info).await;
+                            return Ok(IosMediaResolved {
+                                mode: "stream".to_string(),
+                                url: format!("/api/tracks/{track_id}/stream"),
+                                duration_ms: dur,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = self.resolve_track_audio_stream_opts(track_id, false, data_saver, force_recover).await?;
+        Ok(IosMediaResolved {
+            mode: "stream".to_string(),
+            url: format!("/api/tracks/{track_id}/stream"),
+            duration_ms: track.duration_ms,
+        })
+    }
+
+    pub async fn get_track_hls_m3u8(&self, track_id: i64, data_saver: bool) -> Result<String, AppError> {
+        let key = format!("track:{track_id}:{data_saver}");
+        if let Some(pl) = self.get_cached_hls(&key).await {
+            return Ok(pl);
+        }
+        let _ = self.resolve_ios_track_playback(track_id, false, data_saver, false).await?;
+        self.get_cached_hls(&key)
+            .await
+            .ok_or_else(|| AppError::bad_gateway("HLS поток недоступен для данного трека"))
+    }
+
+    pub async fn resolve_ios_external_playback(
+        &self,
+        source_url: &str,
+        data_saver: bool,
+        title: &str,
+        artist: &str,
+        force_recover: bool,
+    ) -> Result<IosMediaResolved, AppError> {
+        let hls_key = format!("ext:{source_url}:{data_saver}");
+        if force_recover {
+            self.invalidate_cached_hls(&hls_key).await;
+            self.invalidate_cached_remote(&format!("audio:{source_url}:{data_saver}")).await;
+            if let Some(vid) = crate::native_extract::extract_youtube_video_id(source_url) {
+                crate::native_extract::yt_invalidate_player_cache(&vid).await;
+            }
+        } else if self.get_cached_hls(&hls_key).await.is_some() {
+            let ext_qs = format!(
+                "/api/media/hls-external.m3u8?url={}&title={}&artist={}",
+                url::form_urlencoded::byte_serialize(source_url.as_bytes()).collect::<String>(),
+                url::form_urlencoded::byte_serialize(title.as_bytes()).collect::<String>(),
+                url::form_urlencoded::byte_serialize(artist.as_bytes()).collect::<String>(),
+            );
+            return Ok(IosMediaResolved {
+                mode: "hls".to_string(),
+                url: ext_qs,
+                duration_ms: 0,
+            });
+        }
+
+        let try_ext = |u: &str| {
+            let ext_qs = format!(
+                "/api/media/hls-external.m3u8?url={}&title={}&artist={}",
+                url::form_urlencoded::byte_serialize(u.as_bytes()).collect::<String>(),
+                url::form_urlencoded::byte_serialize(title.as_bytes()).collect::<String>(),
+                url::form_urlencoded::byte_serialize(artist.as_bytes()).collect::<String>(),
+            );
+            let stream_qs = format!(
+                "/api/media/stream-external?url={}&title={}&artist={}",
+                url::form_urlencoded::byte_serialize(u.as_bytes()).collect::<String>(),
+                url::form_urlencoded::byte_serialize(title.as_bytes()).collect::<String>(),
+                url::form_urlencoded::byte_serialize(artist.as_bytes()).collect::<String>(),
+            );
+            (ext_qs, stream_qs)
+        };
+
+        if !force_recover {
+            if let Some(res) = self.try_extract_ios_audio_for_url(source_url, data_saver).await {
+                let (ext_qs, stream_qs) = try_ext(source_url);
+                match res {
+                    crate::native_extract::ScIosAudio::HlsPlaylist(pl) => {
+                        self.put_cached_hls(hls_key, pl).await;
+                        return Ok(IosMediaResolved { mode: "hls".to_string(), url: ext_qs, duration_ms: 0 });
+                    }
+                    crate::native_extract::ScIosAudio::Progressive(info) => {
+                        self.put_cached_remote(format!("audio:{source_url}:{data_saver}"), info).await;
+                        return Ok(IosMediaResolved { mode: "stream".to_string(), url: stream_qs, duration_ms: 0 });
+                    }
+                }
+            }
+        }
+
+        if !title.trim().is_empty() || !artist.trim().is_empty() {
+            let cands = self
+                .collect_fallback_candidates(artist, title, 0, Some(source_url))
+                .await;
+            for cand in cands.into_iter().take(4) {
+                if let Some(ref u) = cand.source_url {
+                    if let Some(res) = self.try_extract_ios_audio_for_url(u, data_saver).await {
+                        let (ext_qs, stream_qs) = try_ext(u);
+                        match res {
+                            crate::native_extract::ScIosAudio::HlsPlaylist(pl) => {
+                                self.put_cached_hls(format!("ext:{u}:{data_saver}"), pl.clone()).await;
+                                self.put_cached_hls(hls_key, pl).await;
+                                return Ok(IosMediaResolved { mode: "hls".to_string(), url: ext_qs, duration_ms: cand.duration_ms });
+                            }
+                            crate::native_extract::ScIosAudio::Progressive(info) => {
+                                self.put_cached_remote(format!("audio:{u}:{data_saver}"), info).await;
+                                return Ok(IosMediaResolved { mode: "stream".to_string(), url: stream_qs, duration_ms: cand.duration_ms });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = self
+            .resolve_external_audio_stream(source_url, data_saver, title, artist, force_recover)
+            .await?;
+        let (_, stream_qs) = try_ext(source_url);
+        Ok(IosMediaResolved {
+            mode: "stream".to_string(),
+            url: stream_qs,
+            duration_ms: 0,
+        })
+    }
+
+    pub async fn get_external_hls_m3u8(
+        &self,
+        source_url: &str,
+        data_saver: bool,
+        title: &str,
+        artist: &str,
+    ) -> Result<String, AppError> {
+        let key = format!("ext:{source_url}:{data_saver}");
+        if let Some(pl) = self.get_cached_hls(&key).await {
+            return Ok(pl);
+        }
+        let _ = self
+            .resolve_ios_external_playback(source_url, data_saver, title, artist, false)
+            .await?;
+        self.get_cached_hls(&key)
+            .await
+            .ok_or_else(|| AppError::bad_gateway("HLS поток недоступен"))
     }
 
     pub async fn ensure_preview_audio(&self, source_url: &str) -> Result<(PathBuf, String), AppError> {

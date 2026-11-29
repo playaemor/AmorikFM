@@ -173,6 +173,11 @@ pub async fn start_server(
         routes::run_cover_repair_if_needed(repair_state).await;
     });
 
+    let warm_http = state.media.http.clone();
+    tokio::spawn(async move {
+        native_extract::warm_extractors(warm_http).await;
+    });
+
     let router = build_router(state.clone());
     let handle = tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, router).await {

@@ -4,13 +4,24 @@ on:
   push:
     tags:
       - 'v*'
+      - 'ios-v*'
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Build target (all or ios)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - ios
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
+    if: ${{ !startsWith(github.ref, 'refs/tags/ios-') && (github.event_name != 'workflow_dispatch' || inputs.target != 'ios') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -113,6 +124,7 @@ jobs:
           path: AmorikFM_Setup.exe
 
   build-android:
+    if: ${{ !startsWith(github.ref, 'refs/tags/ios-') && (github.event_name != 'workflow_dispatch' || inputs.target != 'ios') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -260,3 +272,26 @@ jobs:
             AmorikFM.apk
             AmorikFM.ipa
           generate_release_notes: true
+
+  publish-ios-release:
+    if: startsWith(github.ref, 'refs/tags/ios-v')
+    needs: [build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-ipa
+
+      - name: Prepare iOS release notes
+        run: |
+          python3 -c "import json; d = json.load(open('version.json', encoding='utf-8')); open('RELEASE_NOTES_IOS.md', 'w', encoding='utf-8').write((d.get('ios_notes') or d.get('notes', '')) + '\n')"
+
+      - name: Create iOS-only GitHub Release (keep /releases/latest unchanged)
+        uses: softprops/action-gh-release@v2
+        with:
+          name: AmorikFM iOS ${{ github.ref_name }}
+          body_path: RELEASE_NOTES_IOS.md
+          files: AmorikFM.ipa
+          make_latest: "false"
+          generate_release_notes: false

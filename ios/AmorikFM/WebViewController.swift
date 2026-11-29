@@ -34,6 +34,9 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         playback.commandHandler = { [weak self] cmd, arg in
             self?.dispatchNativeCommand(cmd, arg: arg)
         }
+        playback.playerEventHandler = { [weak self] payload in
+            self?.dispatchNativeAudioEvent(payload)
+        }
 
         setupWebView()
         setupLoaderOverlay()
@@ -49,19 +52,31 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
 
         let savedState = PlaybackController.savedPlaybackStateJson()
         let jsLiteral = encodeJsString(savedState)
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.16"
+        let appVerLiteral = encodeJsString(appVer)
         let bridgeJs = """
         (function() {
           window.AmorikNative = {
             platform: 'ios',
+            appVersion: \(appVerLiteral),
             _cachedState: \(jsLiteral),
+            _post: function(msg) {
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.amorik) {
+                window.webkit.messageHandlers.amorik.postMessage(msg);
+              }
+            },
+            nativePlayQueue: function(json) {
+              this._post({ type: 'nativePlayQueue', payload: String(json || '') });
+            },
+            nativeSyncQueue: function(json) {
+              this._post({ type: 'nativeSyncQueue', payload: String(json || '') });
+            },
+            nativeCommand: function(cmd, arg) {
+              this._post({ type: 'nativeCommand', cmd: String(cmd || ''), payload: Number(arg || 0) });
+            },
             updatePlaybackState: function(json) {
               this._cachedState = String(json || '');
-              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.amorik) {
-                window.webkit.messageHandlers.amorik.postMessage({
-                  type: 'updatePlaybackState',
-                  payload: this._cachedState
-                });
-              }
+              this._post({ type: 'updatePlaybackState', payload: this._cachedState });
             },
             getPlaybackState: function() {
               return this._cachedState || '';
@@ -158,6 +173,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
                     self.showBootError()
                     return
                 }
+                self.playback.baseUrl = "http://127.0.0.1:\(port)"
                 self.webView?.load(URLRequest(url: url))
             }
         }
@@ -200,6 +216,17 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         }
     }
 
+    func dispatchNativeAudioEvent(_ payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let rawJson = String(data: data, encoding: .utf8) else { return }
+        let escaped = encodeJsString(rawJson)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let js = "window.__amorikNativeAudioEvent && window.__amorikNativeAudioEvent(\(escaped));"
+            self.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
     func handleAppTerminate() {
         let sem = DispatchSemaphore(value: 0)
         if Thread.isMainThread {
@@ -229,6 +256,13 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
               let type = body["type"] as? String else { return }
         if type == "updatePlaybackState", let json = body["payload"] as? String {
             playback.updateFromJson(json)
+        } else if type == "nativePlayQueue", let json = body["payload"] as? String {
+            playback.playFromJsonPayload(json)
+        } else if type == "nativeSyncQueue", let json = body["payload"] as? String {
+            playback.syncQueueFromJsonPayload(json)
+        } else if type == "nativeCommand", let cmd = body["cmd"] as? String {
+            let arg = (body["payload"] as? NSNumber)?.doubleValue ?? 0
+            playback.handleNativeCommand(cmd, arg: arg)
         }
     }
 

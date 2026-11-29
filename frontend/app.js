@@ -13,9 +13,25 @@ function syncTouchDeviceClass() {
 }
 
 function isSingleTapTrackEvent(pointerType) {
+  if (isTouchPrimaryDevice()) return true;
   if (pointerType === 'touch' || pointerType === 'pen') return true;
   if (pointerType === 'mouse') return false;
-  return isTouchPrimaryDevice();
+  return false;
+}
+
+function isIosPlatform() {
+  return Boolean(
+    (typeof state !== 'undefined' && state.serverSettings && state.serverSettings.platform === 'ios')
+    || (window.AmorikNative && window.AmorikNative.platform === 'ios')
+  );
+}
+
+function useNativeIosAudio() {
+  return Boolean(
+    window.AmorikNative
+    && window.AmorikNative.platform === 'ios'
+    && typeof window.AmorikNative.nativePlayQueue === 'function'
+  );
 }
 
 syncTouchDeviceClass();
@@ -125,6 +141,11 @@ const state = {
     shuffle: false,
     repeat: 'off', // 'off' | 'all' | 'one'
     wantPlaying: false,
+    nativeCurrentTime: 0,
+    nativeDuration: 0,
+    _nativeWinStart: 0,
+    _nativeWinEnd: 0,
+    _videoBgTimer: null,
     _prepareTimer: null,
     _lastPreparedKey: null,
     volume: loadStoredVolume(),
@@ -639,14 +660,107 @@ function openTransferModal() {
 
 let lastNativeSyncMs = 0;
 
+function getAudioCurrentTime() {
+  if (useNativeIosAudio()) {
+    return Number(state.player.nativeCurrentTime || 0);
+  }
+  const a = els.audioPlayer;
+  return (a && Number.isFinite(a.currentTime)) ? a.currentTime : 0;
+}
+
+function getAudioDuration() {
+  if (useNativeIosAudio()) {
+    const nd = Number(state.player.nativeDuration || 0);
+    if (Number.isFinite(nd) && nd > 0) return nd;
+  } else {
+    const a = els.audioPlayer;
+    if (a && Number.isFinite(a.duration) && a.duration > 0) return a.duration;
+  }
+  const tr = state.player.currentTrack;
+  return ((tr && tr.duration_ms) || 0) / 1000;
+}
+
+function setAudioSeekSec(targetSec) {
+  const safe = Math.max(0, Number.isFinite(targetSec) ? targetSec : 0);
+  if (useNativeIosAudio()) {
+    state.player.nativeCurrentTime = safe;
+    try {
+      window.AmorikNative.nativeCommand('seek', Math.round(safe * 1000));
+    } catch {}
+    return;
+  }
+  try {
+    if (els.audioPlayer) els.audioPlayer.currentTime = safe;
+  } catch {}
+}
+
+function buildNativeIosTrackItem(tr, gIdx) {
+  if (!tr) return null;
+  let iosMediaUrl = '';
+  let fallbackStreamUrl = '';
+  if (!tr.isExternal && tr.id) {
+    iosMediaUrl = `/api/tracks/${tr.id}/ios-media`;
+    fallbackStreamUrl = tr.stream_url || `/api/tracks/${tr.id}/stream`;
+  } else {
+    const su = tr.source_url || '';
+    const title = tr.title || '';
+    const artist = tr.artist || '';
+    iosMediaUrl = `/api/media/ios-media-external?url=${encodeURIComponent(su)}&title=${encodeURIComponent(title)}&artist=${encodeURIComponent(artist)}`;
+    fallbackStreamUrl = tr.stream_url || `/api/media/stream-external?url=${encodeURIComponent(su)}&title=${encodeURIComponent(title)}&artist=${encodeURIComponent(artist)}`;
+  }
+  return {
+    id: (!tr.isExternal && tr.id) ? tr.id : null,
+    g_idx: gIdx,
+    title: tr.title || 'AmorikFM',
+    artist: tr.artist || '',
+    duration_ms: tr.duration_ms || 0,
+    cover_url: coverSrc(tr) || '',
+    ios_media_url: iosMediaUrl,
+    stream_url: fallbackStreamUrl,
+    source_url: tr.source_url || '',
+    is_liked: !!tr.is_liked,
+  };
+}
+
+function buildNativeQueuePayload(extra = {}) {
+  const order = state.player.order || [];
+  const cursor = Math.max(0, state.player.cursor);
+  const start = order.length <= 500 ? 0 : Math.max(0, cursor - 40);
+  const end = order.length <= 500 ? order.length : Math.min(order.length, cursor + 220);
+  state.player._nativeWinStart = start;
+  state.player._nativeWinEnd = end;
+  const tracks = [];
+  for (let i = start; i < end; i++) {
+    const tr = state.player.queue[order[i]];
+    const item = buildNativeIosTrackItem(tr, i);
+    if (item) tracks.push(item);
+  }
+  const winCursor = Math.max(0, Math.min(tracks.length - 1, cursor - start));
+  return {
+    tracks,
+    cursor: tracks.length ? winCursor : -1,
+    repeat: state.player.repeat || 'off',
+    shuffle: !!state.player.shuffle,
+    ...extra,
+  };
+}
+
+function syncNativeIosQueue(clearPreload = false) {
+  if (!useNativeIosAudio()) return;
+  if (!state.player.order.length || state.player.cursor < 0) return;
+  try {
+    const payload = buildNativeQueuePayload({ clear_preload: !!clearPreload });
+    window.AmorikNative.nativeSyncQueue(JSON.stringify(payload));
+  } catch {}
+}
+
 function serializePlayerSnapshot() {
   const tr = state.player.currentTrack;
   if (!tr) return null;
   const a = els.audioPlayer;
-  const durSec = (a && Number.isFinite(a.duration) && a.duration > 0)
-    ? a.duration
-    : ((tr.duration_ms || 0) / 1000);
-  const curSec = (a && Number.isFinite(a.currentTime)) ? a.currentTime : 0;
+  const durSec = getAudioDuration();
+  const curSec = getAudioCurrentTime();
+  const isPlaying = useNativeIosAudio() ? !!state.player.playing : !!(a && !a.paused);
   const cov = coverSrc(tr) || '';
   const curIdx = Math.max(0, state.player.cursor);
   const winStart = Math.max(0, curIdx - 20);
@@ -659,7 +773,7 @@ function serializePlayerSnapshot() {
     artist: tr.artist || 'AmorikFM',
     cover_url: cov,
     base_url: location.origin,
-    is_playing: !!(a && !a.paused),
+    is_playing: isPlaying,
     is_liked: !!tr.is_liked,
     shuffle: !!state.player.shuffle,
     position_ms: Math.round(curSec * 1000),
@@ -669,7 +783,7 @@ function serializePlayerSnapshot() {
       queue: winQueue,
       order: winOrder,
       cursor: winCursor,
-      playing: !!(a && !a.paused),
+      playing: isPlaying,
       source_view: state.player.sourceView || null,
       source_playlist_id: state.player.sourcePlaylistId ?? null,
       shuffle: !!state.player.shuffle,
@@ -776,7 +890,14 @@ function restorePlayerSnapshot() {
   const resumeSec = Math.max(0, Number(saved.position_ms || 0) / 1000);
   const durSec = Math.max(resumeSec, Number(saved.duration_ms || tr.duration_ms || 0) / 1000);
   const srcUrl = tr.stream_url || (tr.id ? `/api/tracks/${tr.id}/stream` : '');
-  if (srcUrl) {
+  if (useNativeIosAudio()) {
+    state.player.nativeCurrentTime = resumeSec;
+    state.player.nativeDuration = durSec;
+    syncNativeIosQueue(false);
+    if (resumeSec > 0.5) {
+      setAudioSeekSec(resumeSec);
+    }
+  } else if (srcUrl) {
     els.audioPlayer.src = srcUrl;
     if (resumeSec > 0.5) {
       const applyResumeTime = () => {
@@ -799,7 +920,140 @@ function restorePlayerSnapshot() {
   return true;
 }
 
+window.__amorikNativeAudioEvent = (raw) => {
+  if (!useNativeIosAudio()) return;
+  let ev = null;
+  try {
+    ev = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } catch {}
+  if (!ev || typeof ev !== 'object') return;
+
+  const evType = ev.type || '';
+  const gCur = Number(ev.global_cursor);
+  let trackChanged = false;
+
+  if (Number.isFinite(gCur) && gCur >= 0 && gCur < state.player.order.length) {
+    if (gCur !== state.player.cursor) {
+      state.player.cursor = gCur;
+      const qIdx = state.player.order[gCur];
+      const targetTr = state.player.queue[qIdx] || null;
+      if (targetTr) {
+        state.player.currentTrack = targetTr;
+        trackChanged = true;
+      }
+    }
+  }
+
+  const tr = state.player.currentTrack;
+  const curSec = Math.max(0, Number(ev.current_time || 0));
+  const durSec = Math.max(0, Number(ev.duration || 0)) || ((tr && tr.duration_ms) || 0) / 1000;
+  state.player.nativeCurrentTime = curSec;
+  if (durSec > 0) state.player.nativeDuration = durSec;
+  state.player.wantPlaying = !!ev.want_playing;
+  state.player.playing = !!ev.playing;
+
+  if (trackChanged && tr) {
+    state.lyrics.activeLineIdx = -1;
+    clearBgVideo();
+    if (state.player._videoBgTimer) {
+      clearTimeout(state.player._videoBgTimer);
+      state.player._videoBgTimer = null;
+    }
+    setSeekUi(curSec, durSec);
+    updateNowPlayingUI();
+    renderQueueDrawer();
+    updatePlayButtons();
+    pushNativeAndStoreState(true);
+    if (state.activeView === 'lyrics') {
+      state.lyrics.editMode = false;
+      renderLyricsMainView(tr);
+    } else if (state.lyrics.mobileOpen) {
+      loadTrackLyrics(tr).then(() => {
+        renderMobileLyricsPanel();
+        startLyricsAnimationLoop();
+      }).catch(() => {});
+    }
+    if (state.player.order.length > 500) {
+      const nearStart = gCur > 0 && gCur <= state.player._nativeWinStart + 5;
+      const nearEnd = gCur >= state.player._nativeWinEnd - 15 && state.player._nativeWinEnd < state.player.order.length;
+      if (nearStart || nearEnd) syncNativeIosQueue(false);
+    }
+  }
+
+  if (evType === 'waiting' || evType === 'trackchange') {
+    setLoadingSpinner(Boolean(ev.buffering || evType === 'trackchange'));
+    updatePlayButtons();
+  } else if (evType === 'playing') {
+    setLoadingSpinner(false);
+    if (!state.player.seeking) setSeekUi(curSec, durSec);
+    updatePlayButtons();
+    syncVideoPlayback();
+    if (tr && tr.id && !tr.isExternal && !tr._metaSyncedOnPlay) {
+      tr._metaSyncedOnPlay = true;
+      api(`/api/tracks/${tr.id}`).then((fresh) => applyRefreshedTrackMeta(fresh)).catch(() => {});
+    }
+    if (tr && !state.player.hasVideoBg && trackVideoKey(tr) !== state.player.videoTrackId && !state.player._videoBgTimer) {
+      state.player._videoBgTimer = setTimeout(() => {
+        state.player._videoBgTimer = null;
+        if (state.player.currentTrack === tr && state.player.playing) {
+          setupTrackVideoBackground(tr);
+        }
+      }, 900);
+    }
+  } else if (evType === 'pause' || evType === 'ended') {
+    setLoadingSpinner(false);
+    state.player.playing = false;
+    updatePlayButtons();
+    if (els.bgVideo && !els.bgVideo.paused) els.bgVideo.pause();
+    pushNativeAndStoreState(true);
+  } else if (evType === 'loadedmetadata' || evType === 'seeked' || evType === 'sync') {
+    if (!state.player.seeking) setSeekUi(curSec, durSec);
+    setLoadingSpinner(!!ev.buffering);
+    updatePlayButtons();
+    if (evType === 'sync') updateNowPlayingUI();
+  } else if (evType === 'timeupdate') {
+    if (!state.player.seeking) setSeekUi(curSec, durSec);
+    updateSyncedLyricsHighlight(curSec);
+    pushNativeAndStoreState(false);
+    if (!document.hidden && state.player.hasVideoBg && els.bgVideo && els.bgVideo.readyState >= 2) {
+      const vDur = els.bgVideo.duration;
+      if (Number.isFinite(vDur) && vDur > 2) {
+        const target = curSec % vDur;
+        if (Math.abs(els.bgVideo.currentTime - target) > 1.5) {
+          els.bgVideo.currentTime = target;
+        }
+      }
+    }
+  } else if (evType === 'error') {
+    setLoadingSpinner(false);
+    updatePlayButtons();
+    toast(ev.error || 'Не удалось воспроизвести трек', 'err');
+  }
+};
+
 window.__amorikNativeCmd = (cmd, arg) => {
+  if (useNativeIosAudio()) {
+    if (cmd === 'toggle_like') {
+      likeCurrentTrack().then(() => {
+        syncNativeIosQueue(false);
+        pushNativeAndStoreState(true);
+      }).catch(() => {});
+    } else if (cmd === 'stop') {
+      state.player.wantPlaying = false;
+      state.player.suppressNativeSyncUntil = Date.now() + 3000;
+      flushListenMs(true);
+      state.player.playing = false;
+      setLoadingSpinner(false);
+      updatePlayButtons();
+      syncVideoPlayback();
+      pushNativeAndStoreState(true);
+    } else if (cmd === 'toggle_shuffle') {
+      toggleShuffle();
+      pushNativeAndStoreState(true);
+    }
+    return;
+  }
+
   if (cmd === 'play') {
     if (!state.player.currentTrack) {
       restorePlayerSnapshot();
@@ -885,16 +1139,18 @@ window.__amorikOnResume = () => {
   if (!state.player.currentTrack) {
     restorePlayerSnapshot();
   }
+  if (useNativeIosAudio()) {
+    try { window.AmorikNative.nativeCommand('emitState', 0); } catch {}
+  } else {
+    state.player.playing = !!(els.audioPlayer && !els.audioPlayer.paused);
+  }
   const tr = state.player.currentTrack;
-  state.player.playing = !!(els.audioPlayer && !els.audioPlayer.paused);
   updateNowPlayingUI();
   updatePlayButtons();
   renderQueueDrawer();
   if (tr) {
-    const dur = Number.isFinite(els.audioPlayer.duration) && els.audioPlayer.duration > 0
-      ? els.audioPlayer.duration
-      : (tr.duration_ms || 0) / 1000;
-    setSeekUi(els.audioPlayer.currentTime || 0, dur);
+    const dur = getAudioDuration();
+    setSeekUi(getAudioCurrentTime(), dur);
     if (!document.hidden && !state.prefs.perfMode && state.prefs.videoBgMode !== 'off') {
       if (!state.player.hasVideoBg && trackVideoKey(tr) !== state.player.videoTrackId) {
         setupTrackVideoBackground(tr);
@@ -938,6 +1194,26 @@ function initAudioListeners() {
   a.volume = initVol;
   a.muted = state.player.muted;
   setVolumeUi(initVol, state.player.muted);
+
+  if (els.bgVideo) {
+    const onBgVideoReady = () => {
+      const curKey = trackVideoKey(state.player.currentTrack);
+      if (state.player.videoTrackId && curKey && curKey === state.player.videoTrackId) {
+        state.player.hasVideoBg = true;
+        applyVisualPrefs();
+        syncVideoPlayback();
+      }
+    };
+    els.bgVideo.addEventListener('canplay', onBgVideoReady);
+    els.bgVideo.addEventListener('loadeddata', onBgVideoReady);
+    els.bgVideo.addEventListener('error', () => {
+      clearBgVideo();
+    });
+  }
+
+  if (useNativeIosAudio()) {
+    return;
+  }
 
   a.addEventListener('play', () => {
     state.player.playing = true;
@@ -1064,22 +1340,6 @@ function initAudioListeners() {
       recoverAudioPlayback(tr, a, (tr._retryCount || 0) >= 1);
     }
   }, 4500);
-
-  if (els.bgVideo) {
-    const onBgVideoReady = () => {
-      const curKey = trackVideoKey(state.player.currentTrack);
-      if (state.player.videoTrackId && curKey && curKey === state.player.videoTrackId) {
-        state.player.hasVideoBg = true;
-        applyVisualPrefs();
-        syncVideoPlayback();
-      }
-    };
-    els.bgVideo.addEventListener('canplay', onBgVideoReady);
-    els.bgVideo.addEventListener('loadeddata', onBgVideoReady);
-    els.bgVideo.addEventListener('error', () => {
-      clearBgVideo();
-    });
-  }
 }
 
 function trackVideoKey(track) {
@@ -1169,6 +1429,7 @@ function applyRefreshedTrackMeta(fresh) {
     renderQueueDrawer();
     updateMediaSession(cur);
     pushNativeAndStoreState(true);
+    syncNativeIosQueue(false);
     if (srcChanged) setupTrackVideoBackground(cur);
   }
   for (const qt of state.player.queue) {
@@ -1194,6 +1455,7 @@ function schedulePrewarmNext(curTrack) {
     clearTimeout(state.player._prepareTimer);
     state.player._prepareTimer = null;
   }
+  if (useNativeIosAudio()) return;
   if (!curTrack || !state.player.order.length) return;
   const nextPos = state.player.cursor + 1;
   if (nextPos >= state.player.order.length) return;
@@ -1208,7 +1470,7 @@ function schedulePrewarmNext(curTrack) {
     api(`/api/tracks/${nextTr.id}/prepare`, { method: 'POST' })
       .then((res) => { if (res && res.track) applyRefreshedTrackMeta(res.track); })
       .catch(() => {});
-  }, 3500);
+  }, 450);
 }
 
 function sanitizePlaylistDesc(desc) {
@@ -1379,7 +1641,7 @@ function setQueueAndPlay(tracks, startIdx = 0, sourceCtx = null) {
   renderQueueDrawer();
 }
 
-function playCurrentCursor() {
+function playCurrentCursor(forceRecover = false) {
   const qIdx = state.player.order[state.player.cursor];
   const tr = state.player.queue[qIdx];
   if (!tr) return;
@@ -1389,8 +1651,16 @@ function playCurrentCursor() {
   listenTracker.trackId = (tr.id && !tr.isExternal) ? tr.id : null;
   listenTracker.accMs = 0;
 
+  if (state.player._videoBgTimer) {
+    clearTimeout(state.player._videoBgTimer);
+    state.player._videoBgTimer = null;
+  }
+  clearBgVideo();
+
   state.player.currentTrack = tr;
   state.player.wantPlaying = true;
+  state.player.playing = false;
+  state.lyrics.activeLineIdx = -1;
   tr._retryCount = 0;
   tr._lastGoodSec = 0;
   tr._lastProgressAt = Date.now();
@@ -1403,20 +1673,38 @@ function playCurrentCursor() {
   updateMediaSession(tr);
   pushNativeAndStoreState(true);
 
-  els.audioPlayer.src = tr._baseStreamUrl;
-  els.audioPlayer.play().catch((err) => {
-    setLoadingSpinner(false);
-    if (err && err.name !== 'AbortError') {
-      toast('Нажмите воспроизведение для запуска звука', 'ok');
-    }
-  });
+  if (useNativeIosAudio()) {
+    state.player.nativeCurrentTime = 0;
+    state.player.nativeDuration = (tr.duration_ms || 0) / 1000;
+    try {
+      window.AmorikNative.nativePlayQueue(JSON.stringify(buildNativeQueuePayload({ force_recover: !!forceRecover })));
+    } catch {}
+  } else {
+    try {
+      if (!els.audioPlayer.paused) els.audioPlayer.pause();
+    } catch {}
+    els.audioPlayer.src = tr._baseStreamUrl;
+    els.audioPlayer.play().catch((err) => {
+      setLoadingSpinner(false);
+      if (err && err.name !== 'AbortError') {
+        toast('Нажмите воспроизведение для запуска звука', 'ok');
+      }
+    });
 
-  if (tr.id) {
-    api(`/api/tracks/${tr.id}/play`, { method: 'POST' })
-      .then((fresh) => applyRefreshedTrackMeta(fresh))
-      .catch(() => {});
+    if (tr.id) {
+      api(`/api/tracks/${tr.id}/play`, { method: 'POST' })
+        .then((fresh) => applyRefreshedTrackMeta(fresh))
+        .catch(() => {});
+    }
+    schedulePrewarmNext(tr);
+    state.player._videoBgTimer = setTimeout(() => {
+      state.player._videoBgTimer = null;
+      if (state.player.currentTrack === tr && state.player.wantPlaying) {
+        setupTrackVideoBackground(tr);
+      }
+    }, 700);
   }
-  schedulePrewarmNext(tr);
+
   if (state.activeView === 'lyrics') {
     state.lyrics.editMode = false;
     renderLyricsMainView(tr);
@@ -1426,12 +1714,11 @@ function playCurrentCursor() {
       startLyricsAnimationLoop();
     }).catch(() => {});
   }
-  setupTrackVideoBackground(tr);
 }
 
 function playTrackFromList(trackId, list, sourceCtx = null) {
   const sourceList = list || state.tracksList || [];
-  const idx = sourceList.findIndex((t) => t.id === trackId);
+  const idx = sourceList.findIndex((t) => Number(t.id) === Number(trackId));
   if (idx >= 0) {
     setQueueAndPlay(sourceList, idx, sourceCtx);
   }
@@ -1448,14 +1735,18 @@ function playNext(manual = true) {
   } else {
     state.player.wantPlaying = false;
     state.player.playing = false;
+    if (useNativeIosAudio()) {
+      try { window.AmorikNative.nativeCommand('stop', 0); } catch {}
+    }
     updatePlayButtons();
     pushNativeAndStoreState(true);
   }
 }
 
 function playPrev() {
-  if (els.audioPlayer.currentTime > 3) {
-    els.audioPlayer.currentTime = 0;
+  if (getAudioCurrentTime() > 3) {
+    setAudioSeekSec(0);
+    setSeekUi(0, getAudioDuration());
     return;
   }
   if (!state.player.order.length) return;
@@ -1466,7 +1757,8 @@ function playPrev() {
     state.player.cursor = state.player.order.length - 1;
     playCurrentCursor();
   } else {
-    els.audioPlayer.currentTime = 0;
+    setAudioSeekSec(0);
+    setSeekUi(0, getAudioDuration());
   }
 }
 
@@ -1478,6 +1770,15 @@ function togglePlayPause() {
         playlistId: state.activeView === 'playlist' ? state.activePlaylistId : null,
       });
     }
+    return;
+  }
+  if (useNativeIosAudio()) {
+    const isActive = Boolean(state.player.playing || state.player.wantPlaying);
+    state.player.wantPlaying = !isActive;
+    if (!isActive) setLoadingSpinner(true);
+    try {
+      window.AmorikNative.nativeCommand(isActive ? 'pause' : 'play', 0);
+    } catch {}
     return;
   }
   if (els.audioPlayer.paused) {
@@ -1498,6 +1799,7 @@ function toggleShuffle() {
     state.player.order = buildOrder(state.player.queue.length, curQIdx);
     state.player.cursor = state.player.shuffle ? 0 : curQIdx;
     renderQueueDrawer();
+    syncNativeIosQueue(false);
   }
 }
 
@@ -1509,6 +1811,7 @@ function toggleRepeat() {
   els.repeatOneBadge.classList.toggle('hidden', next !== 'one');
   if (els.mRepeatBtn) els.mRepeatBtn.classList.toggle('active', next !== 'off');
   if (els.mRepeatOneBadge) els.mRepeatOneBadge.classList.toggle('hidden', next !== 'one');
+  syncNativeIosQueue(false);
 }
 
 function updateVolumeIcon() {
@@ -1591,6 +1894,7 @@ function addToQueue(track, playNextFlag = false) {
     toast(`Добавлено в очередь: ${track.title}`, 'ok');
   }
   renderQueueDrawer();
+  syncNativeIosQueue(false);
 }
 
 function renderQueueDrawer() {
@@ -3791,7 +4095,7 @@ function renderLyricsBodyHtml() {
   const d = state.lyrics.data;
   const lines = state.lyrics.parsedLines || [];
   if (lines.length) {
-    const curSec = (els.audioPlayer ? els.audioPlayer.currentTime || 0 : 0) + (state.lyrics.syncOffsetSec || 0);
+    const curSec = getAudioCurrentTime() + (state.lyrics.syncOffsetSec || 0);
     let activeIdx = -1;
     for (let i = 0; i < lines.length; i++) {
       if (lines[i].timeSec <= curSec + 0.06) activeIdx = i;
@@ -3821,10 +4125,15 @@ function bindLyricsSeekClicks(container) {
   container.querySelectorAll('[data-lyric-sec]').forEach((el) => {
     el.onclick = () => {
       const sec = Number(el.dataset.lyricSec);
-      if (Number.isFinite(sec) && els.audioPlayer && state.player.currentTrack) {
+      if (Number.isFinite(sec) && state.player.currentTrack) {
         const audioSec = Math.max(0, sec - (state.lyrics.syncOffsetSec || 0));
-        try { els.audioPlayer.currentTime = audioSec; } catch {}
-        if (els.audioPlayer.paused) {
+        setAudioSeekSec(audioSec);
+        if (useNativeIosAudio()) {
+          if (!state.player.playing && !state.player.wantPlaying) {
+            state.player.wantPlaying = true;
+            try { window.AmorikNative.nativeCommand('play', 0); } catch {}
+          }
+        } else if (els.audioPlayer && els.audioPlayer.paused) {
           state.player.wantPlaying = true;
           els.audioPlayer.play().catch(() => {});
         }
@@ -3857,8 +4166,8 @@ function startLyricsAnimationLoop() {
     const isTouch = document.documentElement.classList.contains('is-touch-device') || window.innerWidth <= 768;
     if (!isTouch || (ts - lyricsLastTouchTick >= 55)) {
       lyricsLastTouchTick = ts;
-      if (els.audioPlayer && state.lyrics.parsedLines && state.lyrics.parsedLines.length) {
-        updateSyncedLyricsHighlight(els.audioPlayer.currentTime || 0);
+      if (state.lyrics.parsedLines && state.lyrics.parsedLines.length) {
+        updateSyncedLyricsHighlight(getAudioCurrentTime());
       }
     }
     lyricsAnimRaf = requestAnimationFrame(step);
@@ -3888,11 +4197,12 @@ function scrollLyricsBoxToCurrent(box, smooth = false) {
     }
     return;
   }
-  const a = els.audioPlayer;
-  if (a && Number.isFinite(a.duration) && a.duration > 10 && (a.currentTime || 0) > 2) {
+  const durSec = getAudioDuration();
+  const curSec = getAudioCurrentTime();
+  if (durSec > 10 && curSec > 2) {
     const maxScroll = Math.max(0, box.scrollHeight - box.clientHeight);
     if (maxScroll > 0) {
-      const ratio = Math.max(0, Math.min(1, a.currentTime / a.duration));
+      const ratio = Math.max(0, Math.min(1, curSec / durSec));
       const top = maxScroll * ratio;
       if (smooth) box.scrollTo({ top, behavior: 'smooth' });
       else box.scrollTop = top;
@@ -4069,7 +4379,7 @@ async function renderLyricsMainView(trackOverride = null) {
         const next = saveTrackLyricOffset(tr, nextRaw);
         if ($('mainLyricsOffResetBtn')) $('mainLyricsOffResetBtn').textContent = formatSyncOffsetLabel(next);
         state.lyrics.userScrollUntil = 0;
-        if (els.audioPlayer) updateSyncedLyricsHighlight(els.audioPlayer.currentTime || 0, true);
+        updateSyncedLyricsHighlight(getAudioCurrentTime(), true);
       };
       if ($('mainLyricsOffMinusBtn')) $('mainLyricsOffMinusBtn').onclick = () => applyOffset((state.lyrics.syncOffsetSec || 0) - 0.5);
       if ($('mainLyricsOffPlusBtn')) $('mainLyricsOffPlusBtn').onclick = () => applyOffset((state.lyrics.syncOffsetSec || 0) + 0.5);
@@ -4175,7 +4485,7 @@ function renderMobileLyricsPanel() {
   const bumpOffset = (delta) => {
     const next = saveTrackLyricOffset(tr, (state.lyrics.syncOffsetSec || 0) + delta);
     if ($('mLyricOffVal')) $('mLyricOffVal').textContent = formatSyncOffsetLabel(next);
-    if (els.audioPlayer) updateSyncedLyricsHighlight(els.audioPlayer.currentTime || 0);
+    updateSyncedLyricsHighlight(getAudioCurrentTime());
   };
   if ($('mLyricOffMinusBtn')) $('mLyricOffMinusBtn').onclick = () => bumpOffset(-0.5);
   if ($('mLyricOffPlusBtn')) $('mLyricOffPlusBtn').onclick = () => bumpOffset(0.5);
@@ -4238,7 +4548,7 @@ async function openTrackLyricsModal(track, startEditing = false) {
       const bumpModalOffset = (delta) => {
         const next = saveTrackLyricOffset(track, (state.lyrics.syncOffsetSec || 0) + delta);
         if ($('mLyricsOffVal')) $('mLyricsOffVal').textContent = formatSyncOffsetLabel(next);
-        if (els.audioPlayer) updateSyncedLyricsHighlight(els.audioPlayer.currentTime || 0);
+        updateSyncedLyricsHighlight(getAudioCurrentTime());
       };
       if ($('mLyricsOffMinusBtn')) $('mLyricsOffMinusBtn').onclick = () => bumpModalOffset(-0.5);
       if ($('mLyricsOffPlusBtn')) $('mLyricsOffPlusBtn').onclick = () => bumpModalOffset(0.5);
@@ -4429,7 +4739,7 @@ function openSwitchSourceModal(tr) {
       box.querySelectorAll('[data-pick-src]').forEach((btn) => {
         btn.onclick = async () => {
           const picked = list[Number(btn.dataset.pickSrc)];
-          await api(`/api/tracks/${tr.id}/source`, {
+          const updated = await api(`/api/tracks/${tr.id}/source`, {
             method: 'POST',
             body: {
               platform: picked.platform,
@@ -4440,8 +4750,16 @@ function openSwitchSourceModal(tr) {
               thumbnail: picked.thumbnail,
             },
           });
+          if (updated && updated.id) applyRefreshedTrackMeta(updated);
           closeModal();
           await reloadCurrentView();
+          const cur = state.player.currentTrack;
+          if (cur && !cur.isExternal && cur.id === tr.id && (state.player.playing || state.player.wantPlaying)) {
+            syncNativeIosQueue(true);
+            playCurrentCursor();
+          } else {
+            syncNativeIosQueue(true);
+          }
           toast('Источник заменён', 'ok');
         };
       });
@@ -4508,6 +4826,7 @@ function showUpdateAvailableModal(info) {
 }
 
 async function checkUpdatesOnLaunch() {
+  if (isIosPlatform()) return;
   try {
     const info = await api('/api/app/update-check');
     if (!info || !info.has_update) return;
@@ -4526,9 +4845,10 @@ async function openSettingsModal(initialTab = 'appearance') {
   } catch {}
 
   const s = state.serverSettings || {};
-  const isIos = s.platform === 'ios' || Boolean(window.AmorikNative && window.AmorikNative.platform === 'ios');
+  const isIos = isIosPlatform();
   const isAndroid = !isIos && (s.platform === 'android' || Boolean(window.AmorikNative));
   const isMobileNative = isIos || isAndroid;
+  const iosDisplayVer = (window.AmorikNative && window.AmorikNative.appVersion) || s.version || '2.1.16';
   const cc = state.prefs.customColors;
   const dlFormat = s.download_format || 'mp3';
   const exportToMusic = typeof s.export_to_music === 'boolean' ? s.export_to_music : true;
@@ -4556,7 +4876,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
   const render = () => {
     showModal(`
-      <div class="modal-title">Настройки AmorikFM (${isIos ? 'iPhone / iOS' : isAndroid ? 'Android' : 'ПК'})</div>
+      <div class="modal-title">Настройки AmorikFM (${isIos ? `iPhone / iOS · v${esc(iosDisplayVer)}` : isAndroid ? 'Android' : 'ПК'})</div>
       <div class="modal-tabs">
         <button class="modal-tab ${activeTab === 'appearance' ? 'active' : ''}" data-stab="appearance">Оформление</button>
         <button class="modal-tab ${activeTab === 'playback' ? 'active' : ''}" data-stab="playback">Звук и загрузка</button>
@@ -4726,17 +5046,19 @@ async function openSettingsModal(initialTab = 'appearance') {
           <button class="pill-cta" id="sOpenTransferBtn">Открыть перенос</button>
         </div>
 
-        <div class="setting-row setting-row-col">
-          <div>
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.15')})</div>
-            <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
+        ${!isIos ? `
+          <div class="setting-row setting-row-col">
+            <div>
+              <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.15')})</div>
+              <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
+            </div>
+            <div class="setting-row-actions">
+              <button class="pill-secondary" id="sCheckUpdateBtn">Проверить</button>
+              <button class="pill-cta ${latestUpdateInfo && latestUpdateInfo.has_update ? '' : 'hidden'}" id="sInstallUpdateBtn">${latestUpdateInfo && latestUpdateInfo.has_update ? `Обновить до v${esc(latestUpdateInfo.latest_version || '')}` : 'Обновить'}</button>
+            </div>
+            ${latestUpdateInfo && latestUpdateInfo.has_update && latestUpdateInfo.notes ? `<div class="update-notes-box" id="sUpdateNotesBox">${esc(latestUpdateInfo.notes)}</div>` : '<div class="update-notes-box hidden" id="sUpdateNotesBox"></div>'}
           </div>
-          <div class="setting-row-actions">
-            <button class="pill-secondary" id="sCheckUpdateBtn">Проверить</button>
-            <button class="pill-cta ${latestUpdateInfo && latestUpdateInfo.has_update ? '' : 'hidden'}" id="sInstallUpdateBtn">${latestUpdateInfo && latestUpdateInfo.has_update ? `Обновить до v${esc(latestUpdateInfo.latest_version || '')}` : 'Обновить'}</button>
-          </div>
-          ${latestUpdateInfo && latestUpdateInfo.has_update && latestUpdateInfo.notes ? `<div class="update-notes-box" id="sUpdateNotesBox">${esc(latestUpdateInfo.notes)}</div>` : '<div class="update-notes-box hidden" id="sUpdateNotesBox"></div>'}
-        </div>
+        ` : ''}
 
         <div class="setting-row" style="border-bottom:none">
           <div>
@@ -4959,48 +5281,50 @@ async function openSettingsModal(initialTab = 'appearance') {
       }
       $('sOpenTransferBtn').onclick = openTransferModal;
 
-      $('sCheckUpdateBtn').onclick = async () => {
-        const st = $('sUpdateStatus');
-        const btn = $('sCheckUpdateBtn');
-        const instBtn = $('sInstallUpdateBtn');
-        const notesBox = $('sUpdateNotesBox');
-        btn.disabled = true;
-        st.textContent = 'Проверка обновлений на GitHub...';
-        try {
-          const info = await api('/api/app/update-check');
-          latestUpdateInfo = info;
-          state.latestUpdateInfo = info;
-          if (info.has_update) {
-            if (info.can_auto_install && info.download_url) {
-              st.textContent = `Доступна версия v${info.latest_version}`;
-              instBtn.textContent = `Обновить до v${info.latest_version}`;
-            } else if (isIos && info.download_url) {
-              st.textContent = `Доступна версия v${info.latest_version} — скачайте AmorikFM.ipa и обновите через Sideloadly`;
-              instBtn.textContent = `Скачать AmorikFM.ipa (v${info.latest_version})`;
+      const chkUpdBtn = $('sCheckUpdateBtn');
+      if (chkUpdBtn) {
+        chkUpdBtn.onclick = async () => {
+          const st = $('sUpdateStatus');
+          const instBtn = $('sInstallUpdateBtn');
+          const notesBox = $('sUpdateNotesBox');
+          chkUpdBtn.disabled = true;
+          st.textContent = 'Проверка обновлений на GitHub...';
+          try {
+            const info = await api('/api/app/update-check');
+            latestUpdateInfo = info;
+            state.latestUpdateInfo = info;
+            if (info.has_update) {
+              if (info.can_auto_install && info.download_url) {
+                st.textContent = `Доступна версия v${info.latest_version}`;
+                instBtn.textContent = `Обновить до v${info.latest_version}`;
+              } else {
+                st.textContent = `Версия v${info.latest_version} ещё собирается или недоступна напрямую`;
+                instBtn.textContent = 'Открыть GitHub Releases';
+              }
+              if (notesBox) {
+                const txt = (info.notes || '').trim();
+                notesBox.textContent = txt;
+                notesBox.classList.toggle('hidden', !txt);
+              }
+              instBtn.classList.remove('hidden');
             } else {
-              st.textContent = `Версия v${info.latest_version} ещё собирается или недоступна напрямую`;
-              instBtn.textContent = 'Открыть GitHub Releases';
+              st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.15'}`;
+              instBtn.classList.add('hidden');
+              if (notesBox) notesBox.classList.add('hidden');
             }
-            if (notesBox) {
-              const txt = (info.notes || '').trim();
-              notesBox.textContent = txt;
-              notesBox.classList.toggle('hidden', !txt);
-            }
-            instBtn.classList.remove('hidden');
-          } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.15'}`;
+          } catch (err) {
+            st.textContent = err.message || 'Не удалось проверить GitHub';
             instBtn.classList.add('hidden');
-            if (notesBox) notesBox.classList.add('hidden');
+          } finally {
+            chkUpdBtn.disabled = false;
           }
-        } catch (err) {
-          st.textContent = err.message || 'Не удалось проверить GitHub';
-          instBtn.classList.add('hidden');
-        } finally {
-          btn.disabled = false;
-        }
-      };
+        };
+      }
 
-      $('sInstallUpdateBtn').onclick = () => performAppUpdateInstall(latestUpdateInfo, $('sUpdateStatus'), $('sInstallUpdateBtn'));
+      const instUpdBtn = $('sInstallUpdateBtn');
+      if (instUpdBtn) {
+        instUpdBtn.onclick = () => performAppUpdateInstall(latestUpdateInfo, $('sUpdateStatus'), $('sInstallUpdateBtn'));
+      }
 
       $('sRepairCoversBtn').onclick = async () => {
         const btn = $('sRepairCoversBtn');
@@ -5260,6 +5584,7 @@ function bindEvents() {
     state.player.order = [0];
     state.player.cursor = 0;
     renderQueueDrawer();
+    syncNativeIosQueue(false);
   };
 
   els.playPauseBtn.onclick = togglePlayPause;
@@ -5294,12 +5619,7 @@ function bindEvents() {
     };
   }
 
-  const getDurationSec = () => {
-    if (Number.isFinite(els.audioPlayer.duration) && els.audioPlayer.duration > 0) {
-      return els.audioPlayer.duration;
-    }
-    return ((state.player.currentTrack && state.player.currentTrack.duration_ms) || 0) / 1000;
-  };
+  const getDurationSec = () => getAudioDuration();
 
   const applySeekFromSlider = (slider) => {
     const dur = getDurationSec();
@@ -5307,9 +5627,7 @@ function bindEvents() {
     const targetSec = ratio * dur;
     setSeekUi(targetSec, dur);
     if (dur > 0 && Number.isFinite(targetSec)) {
-      try {
-        els.audioPlayer.currentTime = targetSec;
-      } catch {}
+      setAudioSeekSec(targetSec);
     }
     state.player.seeking = false;
   };
@@ -5455,7 +5773,9 @@ async function boot() {
       }
     } catch {}
     await switchView(initialView, initialPlId, false);
-    setTimeout(checkUpdatesOnLaunch, 1200);
+    if (!isIosPlatform()) {
+      setTimeout(checkUpdatesOnLaunch, 1200);
+    }
   } catch (err) {
     toast(err.message || 'Ошибка инициализации', 'err');
   }

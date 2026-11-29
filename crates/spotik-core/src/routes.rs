@@ -55,6 +55,8 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/api/tracks/{id}/lyrics", get(get_track_lyrics).post(save_track_lyrics))
         .route("/api/tracks/{id}/cache-video", post(cache_track_video))
         .route("/api/tracks/{id}/source", post(switch_track_source))
+        .route("/api/tracks/{id}/ios-media", get(ios_track_media))
+        .route("/api/tracks/{id}/hls.m3u8", get(ios_track_hls))
         .route("/api/tracks/{id}/stream", get(stream_track))
         .route("/api/tracks/{id}/video-info", get(get_track_video_info))
         .route("/api/tracks/{id}/video", get(stream_track_video))
@@ -66,6 +68,8 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/api/media/import-url", post(import_url))
         .route("/api/media/import-text", post(import_text))
         .route("/api/media/preview", get(preview_media))
+        .route("/api/media/ios-media-external", get(ios_external_media))
+        .route("/api/media/hls-external.m3u8", get(ios_external_hls))
         .route("/api/media/stream-external", get(stream_external_media))
         .route("/api/media/video-info-external", get(video_info_external_media))
         .route("/api/media/video-external", get(video_external_media))
@@ -355,11 +359,12 @@ async fn stream_target(
         StreamTarget::Remote(info) => {
             let client = &state.media.stream_http;
             let raw_range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-            // Window open-ended Range requests on googlevideo to 6 MB segments so 1+ hour mixes seek & buffer fast without CDN throttling
+            // Window open-ended Range requests on googlevideo to quick initial 2 MB then 6 MB slices for fast mobile start & seek
             let windowed_range: Option<String> = if info.url.contains("googlevideo.com") {
                 if let Some(rv) = raw_range.filter(|r| r.starts_with("bytes=") && r.trim().ends_with('-')) {
                     if let Ok(start) = rv.trim().trim_start_matches("bytes=").trim_end_matches('-').parse::<u64>() {
-                        Some(format!("bytes={}-{}", start, start + 6 * 1024 * 1024 - 1))
+                        let win_bytes = if start == 0 { 2 * 1024 * 1024 } else { 6 * 1024 * 1024 };
+                        Some(format!("bytes={}-{}", start, start + win_bytes - 1))
                     } else {
                         None
                     }
@@ -1091,7 +1096,17 @@ async fn prepare_track_stream(
     AxumPath(id): AxumPath<i64>,
 ) -> Result<Json<Value>, AppError> {
     let data_saver = state.settings.read().await.data_saver;
-    let _ = state.media.resolve_track_audio_stream_opts(id, false, data_saver, false).await?;
+    if cfg!(target_os = "ios") {
+        let _ = state
+            .media
+            .resolve_ios_track_playback(id, false, data_saver, false)
+            .await?;
+    } else {
+        let _ = state
+            .media
+            .resolve_track_audio_stream_opts(id, false, data_saver, false)
+            .await?;
+    }
     let tr = state.db.get_track(id).await?;
     Ok(Json(json!({ "ok": true, "track": tr })))
 }
@@ -1299,6 +1314,40 @@ async fn delete_track(
         return Err(AppError::not_found("Трек не найден"));
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+fn m3u8_response(playlist: String) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(playlist))
+        .unwrap()
+}
+
+async fn ios_track_media(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+    Query(q): Query<TrackStreamQuery>,
+) -> Result<Json<Value>, AppError> {
+    let (auto_dl, data_saver) = {
+        let s = state.settings.read().await;
+        (s.auto_download, s.data_saver)
+    };
+    let resolved = state
+        .media
+        .resolve_ios_track_playback(id, auto_dl, data_saver, q.recover)
+        .await?;
+    Ok(Json(json!(resolved)))
+}
+
+async fn ios_track_hls(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Response, AppError> {
+    let data_saver = state.settings.read().await.data_saver;
+    let pl = state.media.get_track_hls_m3u8(id, data_saver).await?;
+    Ok(m3u8_response(pl))
 }
 
 async fn stream_track(
@@ -1977,6 +2026,30 @@ async fn preview_media(
     stream_file_range(&headers, &path, &mime).await
 }
 
+async fn ios_external_media(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<UrlOnlyQuery>,
+) -> Result<Json<Value>, AppError> {
+    let data_saver = state.settings.read().await.data_saver;
+    let resolved = state
+        .media
+        .resolve_ios_external_playback(&q.url, data_saver, &q.title, &q.artist, q.recover)
+        .await?;
+    Ok(Json(json!(resolved)))
+}
+
+async fn ios_external_hls(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<UrlOnlyQuery>,
+) -> Result<Response, AppError> {
+    let data_saver = state.settings.read().await.data_saver;
+    let pl = state
+        .media
+        .get_external_hls_m3u8(&q.url, data_saver, &q.title, &q.artist)
+        .await?;
+    Ok(m3u8_response(pl))
+}
+
 async fn stream_external_media(
     State(state): State<Arc<AppState>>,
     Query(q): Query<UrlOnlyQuery>,
@@ -2597,6 +2670,17 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
 }
 
 async fn check_app_update(State(state): State<Arc<AppState>>) -> Result<Json<Value>, AppError> {
+    if cfg!(target_os = "ios") {
+        return Ok(Json(json!({
+            "app_version": crate::config::APP_VERSION,
+            "latest_version": crate::config::APP_VERSION,
+            "has_update": false,
+            "download_url": serde_json::Value::Null,
+            "release_url": "",
+            "notes": "",
+            "can_auto_install": false,
+        })));
+    }
     let info = fetch_latest_github_info(&state.media.http).await?;
     Ok(Json(info))
 }
