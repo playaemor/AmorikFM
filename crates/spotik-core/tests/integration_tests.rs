@@ -225,6 +225,7 @@ fn test_url_classification_csv_and_scoring() {
         spotify_id: None,
         view_count: 100,
         description: "Provided to YouTube".to_string(),
+        is_live: false,
     };
     let bad = MediaEntry {
         source_title: "in the sea (slowed + reverb 1 hour)".to_string(),
@@ -456,6 +457,7 @@ async fn test_v215_settings_compat_playlist_count_lyrics_and_scoring() {
         spotify_id: None,
         view_count: 1000,
         description: "Provided to YouTube".into(),
+        is_live: false,
     };
     let live = MediaEntry {
         source_id: "l1".into(),
@@ -483,6 +485,34 @@ async fn test_v215_settings_compat_playlist_count_lyrics_and_scoring() {
         ..studio.clone()
     };
     assert!(score_candidate("Miyagi", "Kosandra", 3_600_000, &hour_mix) > 0.0);
+
+    // Live broadcasts (is_live=true or broadcast/cover/minus tags) must be rejected heavily
+    let live_stream = MediaEntry {
+        source_id: "ls1".into(),
+        source_title: "Miyagi - Kosandra (Прямой эфир трансляция 24/7)".into(),
+        uploader: "Radio FM".into(),
+        duration_ms: 0,
+        is_live: true,
+        description: String::new(),
+        ..studio.clone()
+    };
+    let cover_ru = MediaEntry {
+        source_id: "cv1".into(),
+        source_title: "Miyagi - Kosandra (кавер на гитаре)".into(),
+        uploader: "Cover Channel".into(),
+        description: String::new(),
+        ..studio.clone()
+    };
+    let minus_ru = MediaEntry {
+        source_id: "mn1".into(),
+        source_title: "Miyagi - Kosandra (минус без голоса)".into(),
+        uploader: "Karaoke Minus".into(),
+        description: String::new(),
+        ..studio.clone()
+    };
+    assert!(score_candidate("Miyagi", "Kosandra", 215_000, &live_stream) < -5000.0);
+    assert!(score_candidate("Miyagi", "Kosandra", 215_000, &studio) > score_candidate("Miyagi", "Kosandra", 215_000, &cover_ru) + 100.0);
+    assert!(score_candidate("Miyagi", "Kosandra", 215_000, &studio) > score_candidate("Miyagi", "Kosandra", 215_000, &minus_ru) + 100.0);
 
     // Non-streamable reference URLs (Yandex/Spotify catalog pages) must resolve to real audio streams
     assert!(!is_streamable_source_url("https://music.yandex.ru/track/123456"));
@@ -596,6 +626,63 @@ async fn test_v215_settings_compat_playlist_count_lyrics_and_scoring() {
     )
     .unwrap();
     assert_eq!(lyr_get["synced_lyrics"], "[00:05.00] Line 1\n[00:10.00] Line 2");
+
+    // Local listening statistics: /play, /listen, /api/stats, and /api/stats/reset
+    let play_resp = app
+        .clone()
+        .oneshot(Request::post(format!("/api/tracks/{t1_id}/play")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(play_resp.status(), StatusCode::OK);
+
+    let listen_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/tracks/{t1_id}/listen"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"ms":42000}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listen_resp.status(), StatusCode::OK);
+
+    let stats_resp: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone().oneshot(Request::get("/api/stats").body(Body::empty()).unwrap()).await.unwrap().into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stats_resp["total_plays"], 1);
+    assert_eq!(stats_resp["played_tracks"], 1);
+    assert_eq!(stats_resp["total_listened_ms"], 42_000);
+    assert_eq!(stats_resp["top_tracks"][0]["id"], t1_id);
+    assert_eq!(stats_resp["top_tracks"][0]["listened_ms"], 42_000);
+    assert_eq!(stats_resp["top_artists"][0]["artist"], "Artist");
+    assert_eq!(stats_resp["top_artists"][0]["listened_ms"], 42_000);
+
+    let reset_resp = app
+        .clone()
+        .oneshot(Request::post("/api/stats/reset").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), StatusCode::OK);
+
+    let stats_after_reset: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone().oneshot(Request::get("/api/stats").body(Body::empty()).unwrap()).await.unwrap().into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stats_after_reset["total_plays"], 0);
+    assert_eq!(stats_after_reset["played_tracks"], 0);
+    assert_eq!(stats_after_reset["total_listened_ms"], 0);
 
     // Remove track 2 from playlist -> track_count must drop immediately to 1 in BOTH /api/playlists and /api/playlists/{id}
     let rm_resp = app

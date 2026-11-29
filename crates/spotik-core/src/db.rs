@@ -139,11 +139,32 @@ pub struct TrackDto {
     pub is_explicit: bool,
     pub is_liked: bool,
     pub play_count: i64,
+    #[serde(default)]
+    pub listened_ms: i64,
     pub last_played_at: Option<String>,
     pub added_at: String,
     pub has_lyrics: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtistStatDto {
+    pub artist: String,
+    pub play_count: i64,
+    pub listened_ms: i64,
+    pub track_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListeningStatsDto {
+    pub total_plays: i64,
+    pub played_tracks: i64,
+    pub total_tracks: i64,
+    pub total_listened_ms: i64,
+    pub top_tracks: Vec<TrackDto>,
+    pub recent_tracks: Vec<TrackDto>,
+    pub top_artists: Vec<ArtistStatDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +290,7 @@ impl Database {
                 is_explicit INTEGER DEFAULT 0,
                 is_liked INTEGER DEFAULT 0,
                 play_count INTEGER DEFAULT 0,
+                listened_ms INTEGER DEFAULT 0,
                 last_played_at TEXT,
                 added_at TEXT NOT NULL,
                 lyrics TEXT,
@@ -805,6 +827,120 @@ impl Database {
         .await
     }
 
+    pub async fn add_listen_ms(&self, track_id: i64, delta_ms: i64) -> Result<Option<TrackDto>, AppError> {
+        let clamped = delta_ms.clamp(0, 600_000);
+        self.call(move |conn, paths| {
+            if clamped > 0 {
+                let now = utc_now();
+                conn.execute(
+                    "UPDATE tracks SET listened_ms = COALESCE(listened_ms, 0) + ?1, last_played_at = COALESCE(last_played_at, ?2) WHERE id = ?3",
+                    params![clamped, now, track_id],
+                )?;
+            }
+            get_track_sync(conn, paths, track_id)
+        })
+        .await
+    }
+
+    pub async fn get_listening_stats(&self) -> Result<ListeningStatsDto, AppError> {
+        self.call(|conn, paths| {
+            let (total_plays, played_tracks, total_tracks, total_listened_ms): (i64, i64, i64, i64) =
+                conn.query_row(
+                    "
+                    SELECT
+                        COALESCE(SUM(COALESCE(play_count, 0)), 0),
+                        COALESCE(SUM(CASE WHEN COALESCE(play_count, 0) > 0 THEN 1 ELSE 0 END), 0),
+                        COUNT(*),
+                        COALESCE(SUM(
+                            CASE
+                                WHEN COALESCE(listened_ms, 0) > 0 THEN listened_ms
+                                ELSE COALESCE(play_count, 0) * COALESCE(duration_ms, 0)
+                            END
+                        ), 0)
+                    FROM tracks
+                    ",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+
+            let mut top_stmt = conn.prepare(
+                "
+                SELECT * FROM tracks
+                WHERE COALESCE(play_count, 0) > 0 OR COALESCE(listened_ms, 0) > 0
+                ORDER BY COALESCE(play_count, 0) DESC, COALESCE(listened_ms, 0) DESC, COALESCE(last_played_at, '') DESC, id DESC
+                LIMIT 25
+                ",
+            )?;
+            let top_tracks: Vec<TrackDto> = top_stmt
+                .query_map([], |r| Ok(row_to_track(r, paths, None)))?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut recent_stmt = conn.prepare(
+                "
+                SELECT * FROM tracks
+                WHERE last_played_at IS NOT NULL AND TRIM(last_played_at) != ''
+                ORDER BY last_played_at DESC, id DESC
+                LIMIT 12
+                ",
+            )?;
+            let recent_tracks: Vec<TrackDto> = recent_stmt
+                .query_map([], |r| Ok(row_to_track(r, paths, None)))?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut artist_stmt = conn.prepare(
+                "
+                SELECT
+                    MIN(artist) AS artist_name,
+                    COALESCE(SUM(COALESCE(play_count, 0)), 0) AS plays,
+                    COALESCE(SUM(
+                        CASE
+                            WHEN COALESCE(listened_ms, 0) > 0 THEN listened_ms
+                            ELSE COALESCE(play_count, 0) * COALESCE(duration_ms, 0)
+                        END
+                    ), 0) AS total_ms,
+                    COUNT(*) AS tracks_cnt
+                FROM tracks
+                WHERE COALESCE(play_count, 0) > 0 OR COALESCE(listened_ms, 0) > 0
+                GROUP BY LOWER(TRIM(artist))
+                ORDER BY plays DESC, total_ms DESC, tracks_cnt DESC
+                LIMIT 12
+                ",
+            )?;
+            let top_artists: Vec<ArtistStatDto> = artist_stmt
+                .query_map([], |r| {
+                    Ok(ArtistStatDto {
+                        artist: r.get::<_, String>(0)?,
+                        play_count: r.get(1)?,
+                        listened_ms: r.get(2)?,
+                        track_count: r.get(3)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(ListeningStatsDto {
+                total_plays,
+                played_tracks,
+                total_tracks,
+                total_listened_ms,
+                top_tracks,
+                recent_tracks,
+                top_artists,
+            })
+        })
+        .await
+    }
+
+    pub async fn reset_listening_stats(&self) -> Result<(), AppError> {
+        self.call(|conn, _| {
+            conn.execute(
+                "UPDATE tracks SET play_count = 0, listened_ms = 0, last_played_at = NULL",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn update_track_media(
         &self,
         track_id: i64,
@@ -1188,6 +1324,9 @@ fn ensure_extra_columns(conn: &Connection) -> Result<(), AppError> {
     if !cols.contains("lyrics_synced") {
         conn.execute("ALTER TABLE tracks ADD COLUMN lyrics_synced TEXT", [])?;
     }
+    if !cols.contains("listened_ms") {
+        conn.execute("ALTER TABLE tracks ADD COLUMN listened_ms INTEGER DEFAULT 0", [])?;
+    }
     drop(stmt);
 
     let mut pl_stmt = conn.prepare("PRAGMA table_info(playlists)")?;
@@ -1383,6 +1522,7 @@ fn row_to_track(row: &Row<'_>, paths: &AppPaths, position: Option<i64>) -> Track
         is_explicit: row.get::<_, Option<i64>>("is_explicit").unwrap_or(None).unwrap_or(0) != 0,
         is_liked: row.get::<_, Option<i64>>("is_liked").unwrap_or(None).unwrap_or(0) != 0,
         play_count: row.get::<_, Option<i64>>("play_count").unwrap_or(None).unwrap_or(0),
+        listened_ms: row.get::<_, Option<i64>>("listened_ms").unwrap_or(None).unwrap_or(0),
         last_played_at: row.get("last_played_at").unwrap_or(None),
         added_at: row.get("added_at").unwrap_or_default(),
         has_lyrics,

@@ -35,8 +35,8 @@ android {
         applicationId = "com.amorikfm.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "2.1.12"
+        versionCode = 15
+        versionName = "2.1.13"
         multiDexEnabled = true
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

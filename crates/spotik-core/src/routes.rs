@@ -45,6 +45,9 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/api/tracks/{id}", get(get_track).patch(update_track).delete(delete_track))
         .route("/api/tracks/{id}/like", post(toggle_like))
         .route("/api/tracks/{id}/play", post(record_play))
+        .route("/api/tracks/{id}/listen", post(record_listen))
+        .route("/api/stats", get(get_stats))
+        .route("/api/stats/reset", post(reset_stats))
         .route("/api/tracks/{id}/prepare", post(prepare_track_stream))
         .route("/api/tracks/{id}/cache", post(cache_track))
         .route("/api/tracks/{id}/download-file", get(download_track_file))
@@ -766,6 +769,7 @@ async fn add_track_to_playlist(
         spotify_id: payload.spotify_id,
         view_count: 0,
         description: String::new(),
+        is_live: false,
     };
 
     let track = import_single_entry(&state, entry, Some(playlist_id), auto_cache).await?;
@@ -978,6 +982,35 @@ async fn record_play(
         });
     }
     Ok(Json(json!(tr)))
+}
+
+#[derive(Deserialize)]
+struct ListenPayload {
+    #[serde(default)]
+    ms: i64,
+}
+
+async fn record_listen(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+    Json(payload): Json<ListenPayload>,
+) -> Result<Json<Value>, AppError> {
+    let tr = state
+        .db
+        .add_listen_ms(id, payload.ms)
+        .await?
+        .ok_or_else(|| AppError::not_found("Трек не найден"))?;
+    Ok(Json(json!(tr)))
+}
+
+async fn get_stats(State(state): State<Arc<AppState>>) -> Result<Json<Value>, AppError> {
+    let stats = state.db.get_listening_stats().await?;
+    Ok(Json(json!(stats)))
+}
+
+async fn reset_stats(State(state): State<Arc<AppState>>) -> Result<Json<Value>, AppError> {
+    state.db.reset_listening_stats().await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn prepare_track_stream(
@@ -1716,6 +1749,7 @@ async fn run_import_text_core(
             spotify_id: None,
             view_count: 0,
             description: String::new(),
+            is_live: false,
         })
         .collect();
 

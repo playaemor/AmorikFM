@@ -202,7 +202,7 @@ class LocalHttpServer(
                         JSONObject()
                             .put("ok", true)
                             .put("app", "AmorikFM")
-                            .put("version", "2.1.12")
+                            .put("version", "2.1.13")
                             .put("ytdlp", true)
                             .put("ffmpeg", true)
                             .put("track_count", tracks.length())
@@ -395,6 +395,23 @@ class LocalHttpServer(
                         pool.execute { runCatching { media.cacheTrackAudio(id) } }
                     }
                     sendJson(out, 200, tr)
+                }
+
+                p.matches(Regex("^/api/tracks/\\d+/listen$")) && req.method == "POST" -> {
+                    val id = p.split("/")[3].toLong()
+                    val b = if (req.body.isNotEmpty()) runCatching { JSONObject(String(req.body, Charsets.UTF_8)) }.getOrNull() else null
+                    val ms = b?.optLong("ms", 0L) ?: 0L
+                    val tr = db.addListenMs(id, ms) ?: return sendErr(out, 404, "Трек не найден")
+                    sendJson(out, 200, tr)
+                }
+
+                p == "/api/stats" && req.method == "GET" -> {
+                    sendJson(out, 200, db.getListeningStats())
+                }
+
+                p == "/api/stats/reset" && req.method == "POST" -> {
+                    db.resetListeningStats()
+                    sendJson(out, 200, JSONObject().put("ok", true))
                 }
 
                 p.matches(Regex("^/api/tracks/\\d+/prepare$")) && req.method == "POST" -> {
@@ -1212,7 +1229,7 @@ class LocalHttpServer(
     }
 
     private fun checkGithubUpdate(): JSONObject {
-        val curVer = "2.1.12"
+        val curVer = "2.1.13"
         val client = OkHttpDownloader.getInstance().client
         val repo = "playaemor/AmorikFM"
 
@@ -1327,7 +1344,7 @@ class LocalHttpServer(
         val dlClient = OkHttpDownloader.getInstance().client.newBuilder()
             .readTimeout(180, TimeUnit.SECONDS)
             .build()
-        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.12").build()
+        val req = Request.Builder().url(downloadUrl).header("User-Agent", "AmorikFM/2.1.13").build()
         dlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Ошибка скачивания APK (HTTP ${resp.code})")
             resp.body?.byteStream()?.use { inp ->

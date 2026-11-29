@@ -26,15 +26,47 @@ const PENALTY_PHRASES: &[&str] = &[
     "bass boosted",
     "live at",
     "live @",
+    "live from",
+    "live session",
+    "live performance",
+    "live version",
+    "live lounge",
+    "bbc radio",
     "tiny desk",
     "colors show",
     "без слов",
+    "без голоса",
     "no vocals",
     "without vocals",
     "off vocal",
     "backing track",
     "type beat",
     "живой звук",
+    "живое выступление",
+    "прямой эфир",
+    "прямая трансляция",
+    "live stream",
+    "24/7",
+    "cover by",
+    "кавер на",
+    "vocal cover",
+    "guitar cover",
+    "drum cover",
+    "piano cover",
+    "bass cover",
+    "russian cover",
+    "русский кавер",
+    "на русском",
+    "на пианино",
+    "на гитаре",
+    "in the style of",
+    "made famous by",
+    "ai cover",
+    "ai version",
+    "ai версия",
+    "piano version",
+    "guitar version",
+    "music box",
 ];
 
 const PENALTY_WORDS: &[&str] = &[
@@ -42,40 +74,83 @@ const PENALTY_WORDS: &[&str] = &[
     "reverb",
     "nightcore",
     "8d",
+    "pitched",
     "karaoke",
     "reaction",
     "loop",
     "cover",
+    "tribute",
+    "parody",
     "remix",
+    "mashup",
+    "bootleg",
     "live",
+    "livestream",
+    "stream",
     "acoustic",
     "instrumental",
     "piano",
     "guitar",
+    "orchestral",
+    "chiptune",
+    "lullaby",
     "tutorial",
+    "chords",
+    "tabs",
+    "teaser",
+    "trailer",
+    "fanmade",
     "minus",
     "минус",
     "минусовка",
     "караоке",
     "реакция",
     "кавер",
+    "перепевка",
+    "пародия",
+    "трибьют",
     "ремикс",
+    "мэшап",
     "лайв",
     "концерт",
     "concert",
     "выступление",
     "festival",
     "фестиваль",
+    "tour",
+    "квартирник",
     "unplugged",
     "session",
+    "трансляция",
+    "эфир",
+    "стрим",
+    "радио",
     "инструментал",
+    "инструментальная",
     "акустика",
     "acapella",
     "акапелла",
     "акапела",
+    "разбор",
+    "аккорды",
+    "табы",
+    "тизер",
+    "трейлер",
+    "нейросеть",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const LIVE_BROADCAST_PHRASES: &[&str] = &[
+    "прямой эфир",
+    "прямая трансляция",
+    "трансляция",
+    "livestream",
+    "live stream",
+    "24/7",
+    "radio live",
+    "в эфире",
+];
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaEntry {
     pub platform: String,
     pub source_id: String,
@@ -90,6 +165,8 @@ pub struct MediaEntry {
     pub view_count: i64,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub is_live: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,10 +391,13 @@ impl MediaService {
                 }
             }
         }
-        // Keep organic platform rank, pushing unrequested live/instrumental/karaoke variants below studio versions.
+        // Push active livestreams & unrequested live/instrumental/cover variants below studio versions.
         let clean_low = clean.to_lowercase();
         let query_tokens = tokenize(&clean_low);
         merged.sort_by_key(|entry| {
+            if entry.is_live {
+                return 2i32;
+            }
             let ct = entry.source_title.to_lowercase();
             let ct_tokens = tokenize(&ct);
             let penalty = unwanted_variant_penalty(&ct, &ct_tokens, &clean_low, &query_tokens);
@@ -491,6 +571,7 @@ impl MediaService {
             spotify_id: None,
             view_count: 0,
             description: String::new(),
+            is_live: false,
         };
         Some(InspectResponse {
             kind: "track".to_string(),
@@ -571,6 +652,7 @@ impl MediaService {
             spotify_id: None,
             view_count: 0,
             description: String::new(),
+            is_live: false,
         };
         Some(InspectResponse {
             kind: "track".to_string(),
@@ -604,6 +686,7 @@ impl MediaService {
             spotify_id: None,
             view_count: 0,
             description: String::new(),
+            is_live: false,
         };
         Some(InspectResponse {
             kind: "track".to_string(),
@@ -680,6 +763,7 @@ impl MediaService {
                     spotify_id: Some(entity_id.to_string()),
                     view_count: 0,
                     description: String::new(),
+                    is_live: false,
                 }],
             });
         }
@@ -743,6 +827,7 @@ impl MediaService {
                         spotify_id: if tid.is_empty() { None } else { Some(tid) },
                         view_count: 0,
                         description: String::new(),
+                        is_live: false,
                     },
                 )
             }));
@@ -1325,32 +1410,60 @@ impl MediaService {
         title: &str,
         expected_ms: i64,
     ) -> Result<Option<MediaEntry>, AppError> {
-        let yt_query = format!("{artist} - {title}").trim_matches(|c| c == ' ' || c == '-').to_string();
+        let base_query = format!("{artist} - {title}")
+            .trim_matches(|c| c == ' ' || c == '-')
+            .to_string();
+        let audio_query = format!("{artist} {title} official audio").trim().to_string();
+        let sc_query = format!("{artist} {title}").trim().to_string();
+        let expected_low = format!("{artist} {title}").to_lowercase();
+        let expected_tokens = tokenize(&expected_low);
+
         let mut best: Option<MediaEntry> = None;
         let mut best_score = -9999.0f64;
 
-        if let Ok(candidates) = self.search_media(&yt_query, "youtube", 1, 8).await {
+        let consider = |cand: MediaEntry,
+                        best: &mut Option<MediaEntry>,
+                        best_score: &mut f64| {
+            if cand.is_live {
+                return;
+            }
+            let s = score_candidate(artist, title, expected_ms, &cand);
+            if s > *best_score {
+                *best_score = s;
+                *best = Some(cand);
+            }
+        };
+
+        if let Ok(candidates) = self.search_media(&base_query, "youtube", 1, 8).await {
             for cand in candidates {
-                let s = score_candidate(artist, title, expected_ms, &cand);
-                if s > best_score {
-                    best_score = s;
-                    best = Some(cand);
-                }
+                consider(cand, &mut best, &mut best_score);
             }
         }
 
-        if best.is_some() && best_score >= 70.0 {
+        // Only short-circuit early if we already have an unmistakable clean studio match
+        let strong_studio = best.as_ref().is_some_and(|b| {
+            let ct = b.source_title.to_lowercase();
+            let ctok = tokenize(&ct);
+            let clean_var = unwanted_variant_penalty(&ct, &ctok, &expected_low, &expected_tokens) <= 0.0;
+            let dur_ok = expected_ms <= 0 || (b.duration_ms > 0 && (b.duration_ms - expected_ms).abs() <= 8_000);
+            clean_var && dur_ok && best_score >= 105.0
+        });
+        if strong_studio {
             return Ok(best);
         }
 
-        let sc_query = format!("{artist} {title}").trim().to_string();
-        if let Ok(sc_candidates) = self.search_media(&sc_query, "soundcloud", 1, 5).await {
-            for cand in sc_candidates {
-                let s = score_candidate(artist, title, expected_ms, &cand);
-                if s > best_score {
-                    best_score = s;
-                    best = Some(cand);
-                }
+        let (yt_audio_res, sc_res) = tokio::join!(
+            self.search_media(&audio_query, "youtube", 1, 6),
+            self.search_media(&sc_query, "soundcloud", 1, 6)
+        );
+        if let Ok(yt_cands) = yt_audio_res {
+            for cand in yt_cands {
+                consider(cand, &mut best, &mut best_score);
+            }
+        }
+        if let Ok(sc_cands) = sc_res {
+            for cand in sc_cands {
+                consider(cand, &mut best, &mut best_score);
             }
         }
 
@@ -2169,6 +2282,9 @@ impl MediaService {
         for res in [yt1, yt2, sc1] {
             if let Ok(list) = res {
                 for item in list {
+                    if item.is_live {
+                        continue;
+                    }
                     if let Some(ref u) = item.source_url {
                         if seen.insert(u.clone()) {
                             if item.platform == "soundcloud" {
@@ -2899,6 +3015,7 @@ fn parse_pathfinder_playlist_items(arr: &Value) -> Vec<MediaEntry> {
             spotify_id: if tid.is_empty() { None } else { Some(tid) },
             view_count: 0,
             description: String::new(),
+            is_live: false,
         });
     }
     out
@@ -2979,6 +3096,7 @@ fn yandex_track_to_entry(t: &Value) -> Option<MediaEntry> {
         spotify_id: None,
         view_count: 0,
         description: String::new(),
+        is_live: false,
     })
 }
 
@@ -3129,6 +3247,14 @@ fn normalize_entry(entry: &Value, platform_hint: Option<&str>) -> MediaEntry {
         .unwrap_or("");
     let (artist, clean_title) = split_artist_title(raw_title, raw_uploader, platform);
     let duration_ms = entry["duration"].as_f64().map(|d| (d * 1000.0) as i64).unwrap_or(0);
+    let live_status = entry["live_status"].as_str().unwrap_or("");
+    let title_low = raw_title.to_lowercase();
+    let url_low = source_url.to_lowercase();
+    let is_live = entry["is_live"].as_bool() == Some(true)
+        || matches!(live_status, "is_live" | "is_upcoming" | "post_live")
+        || url_low.contains("/live/")
+        || (platform == "youtube" && (entry["duration"].is_null() || duration_ms <= 0))
+        || LIVE_BROADCAST_PHRASES.iter().any(|p| title_low.contains(p));
 
     MediaEntry {
         platform: platform.to_string(),
@@ -3143,6 +3269,7 @@ fn normalize_entry(entry: &Value, platform_hint: Option<&str>) -> MediaEntry {
         spotify_id: None,
         view_count: entry["view_count"].as_i64().unwrap_or(0),
         description: entry["description"].as_str().unwrap_or("").to_string(),
+        is_live,
     }
 }
 
@@ -3203,46 +3330,91 @@ fn split_artist_title(raw_title: &str, raw_uploader: &str, platform: &str) -> (S
 }
 
 pub fn score_candidate(artist: &str, title: &str, expected_ms: i64, entry: &MediaEntry) -> f64 {
+    if entry.is_live {
+        return -10_000.0;
+    }
     let mut score = 0.0;
-    let expected_text = format!("{artist} {title}").to_lowercase();
+    let artist_low = artist.to_lowercase();
+    let title_low = title.to_lowercase();
+    let expected_text = format!("{artist_low} {title_low}");
     let cand_title = entry.source_title.to_lowercase();
     let cand_uploader = entry.uploader.to_lowercase();
     let cand_desc = entry.description.to_lowercase();
+    let cand_url = entry.source_url.as_deref().unwrap_or("").to_lowercase();
     let cand_all = format!("{cand_title} {cand_uploader}");
 
-    if expected_ms > 0 && entry.duration_ms > 0 {
-        let diff_s = (expected_ms - entry.duration_ms).abs() as f64 / 1000.0;
-        let expected_s = expected_ms as f64 / 1000.0;
-        if expected_s >= 1200.0 && diff_s <= expected_s * 0.06 {
-            score += 45.0;
-        } else if diff_s <= 3.0 {
-            score += 65.0;
-        } else if diff_s <= 8.0 {
-            score += 45.0;
-        } else if diff_s <= 15.0 {
-            score += 20.0;
-        } else if diff_s <= 30.0 {
-            score -= 10.0;
-        } else if diff_s <= 75.0 {
-            score -= 55.0;
-        } else {
-            score -= 140.0;
-        }
+    if cand_url.contains("/shorts/") && (expected_ms <= 0 || expected_ms > 45_000) {
+        score -= 250.0;
     }
 
-    if cand_uploader.ends_with("- topic") || cand_desc.contains("provided to youtube") {
-        score += 35.0;
+    if expected_ms > 0 {
+        if entry.duration_ms <= 0 {
+            score -= 180.0;
+        } else {
+            let diff_s = (expected_ms - entry.duration_ms).abs() as f64 / 1000.0;
+            let expected_s = expected_ms as f64 / 1000.0;
+            if expected_s >= 1200.0 && diff_s <= expected_s * 0.06 {
+                score += 55.0;
+            } else if diff_s <= 3.0 {
+                score += 70.0;
+            } else if diff_s <= 8.0 {
+                score += 48.0;
+            } else if diff_s <= 15.0 {
+                score += 20.0;
+            } else if diff_s <= 30.0 {
+                score -= 20.0;
+            } else if diff_s <= 60.0 {
+                score -= 90.0;
+            } else {
+                score -= 220.0;
+            }
+        }
+    } else if entry.duration_ms > 720_000
+        && !expected_text.contains("mix")
+        && !expected_text.contains("concert")
+        && !expected_text.contains("час")
+    {
+        // Reject multi-hour mixes/concerts when looking up a normal track without reference length
+        score -= 140.0;
     }
-    if cand_title.contains("official audio") || cand_title.contains("(audio)") {
-        score += 12.0;
+
+    let artist_tokens = tokenize(&artist_low);
+    let title_tokens = tokenize(&title_low);
+    let uploader_tokens = tokenize(&cand_uploader);
+
+    if cand_uploader.ends_with("- topic")
+        || cand_desc.contains("provided to youtube")
+        || cand_desc.contains("auto-generated by youtube")
+    {
+        score += 55.0;
+    } else if !artist_tokens.is_empty() && artist_tokens.intersection(&uploader_tokens).count() > 0 {
+        score += 20.0;
+    }
+    if cand_title.contains("official audio") || cand_title.contains("(audio)") || cand_title.contains("[audio]") {
+        score += 24.0;
+    } else if cand_title.contains("lyric") || cand_title.contains("текст") {
+        score += 8.0;
+    }
+    if (cand_title.contains("official video") || cand_title.contains("official music video"))
+        && !cand_title.contains("audio")
+    {
+        score -= 8.0;
     }
 
     let exp_tokens = tokenize(&expected_text);
     let cand_tokens = tokenize(&cand_all);
     let cand_title_tokens = tokenize(&cand_title);
-    if !exp_tokens.is_empty() {
-        let overlap = exp_tokens.intersection(&cand_tokens).count() as f64 / exp_tokens.len() as f64;
-        score += overlap * 40.0;
+    if !title_tokens.is_empty() {
+        let t_cov = title_tokens.intersection(&cand_tokens).count() as f64 / title_tokens.len() as f64;
+        score += t_cov * 42.0;
+    }
+    if !artist_tokens.is_empty() {
+        let a_hits = artist_tokens.intersection(&cand_tokens).count();
+        if a_hits == 0 {
+            score -= 75.0;
+        } else {
+            score += (a_hits as f64 / artist_tokens.len() as f64) * 28.0;
+        }
     }
 
     score -= unwanted_variant_penalty(&cand_title, &cand_title_tokens, &expected_text, &exp_tokens);
@@ -3258,12 +3430,12 @@ fn unwanted_variant_penalty(
     let mut penalty = 0.0;
     for phrase in PENALTY_PHRASES {
         if cand_title_lower.contains(phrase) && !expected_lower.contains(phrase) {
-            penalty += 85.0;
+            penalty += 145.0;
         }
     }
     for word in PENALTY_WORDS {
         if cand_title_tokens.contains(*word) && !expected_tokens.contains(*word) {
-            penalty += 75.0;
+            penalty += 125.0;
         }
     }
     penalty

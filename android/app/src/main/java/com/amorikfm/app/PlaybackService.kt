@@ -185,7 +185,7 @@ class PlaybackService : Service() {
         } else {
             startForeground(NOTIF_ID, buildNotification())
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     fun applyStateJson(jsonStr: String) {
@@ -385,6 +385,25 @@ class PlaybackService : Service() {
             }
             nm.createNotificationChannel(ch)
         }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        curPlaying = false
+        latestStateJson = null
+        dispatchCommand("stop", 0L)
+        runCatching {
+            mediaSession.isActive = false
+            androidx.core.app.ServiceCompat.stopForeground(
+                this,
+                androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE
+            )
+        }
+        runCatching {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            nm?.cancel(NOTIF_ID)
+        }
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {

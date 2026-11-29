@@ -176,6 +176,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         if (isFinishing) {
+            if (::webView.isInitialized) {
+                runCatching {
+                    webView.evaluateJavascript("window.__amorikNativeCmd&&window.__amorikNativeCmd('stop',0);", null)
+                    webView.onPause()
+                    webView.pauseTimers()
+                }
+            }
+            runCatching { stopService(Intent(this, PlaybackService::class.java)) }
             PlaybackService.commandHandler = null
             AmorikApplication.apkInstallHandler = null
         }

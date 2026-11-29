@@ -22,6 +22,7 @@ import org.schabi.newpipe.extractor.StreamingService
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.File
 import java.io.RandomAccessFile
@@ -45,7 +46,8 @@ data class MediaItem(
     val durationMs: Long,
     val thumbnail: String?,
     val spotifyId: String? = null,
-    val viewCount: Long = 0L
+    val viewCount: Long = 0L,
+    val isLive: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("platform", platform)
@@ -60,6 +62,7 @@ data class MediaItem(
         .put("spotify_id", spotifyId ?: JSONObject.NULL)
         .put("view_count", viewCount)
         .put("description", "")
+        .put("is_live", isLive)
 }
 
 data class RemoteStreamInfo(
@@ -183,17 +186,37 @@ class AmorikMedia(
     fun resolveBestMatch(title: String, artist: String, expectedMs: Long): MediaItem? {
         val q = "$artist - $title".trim().trimStart('-').trim()
         if (q.isEmpty()) return null
-        val ytCands = searchMedia(q, "youtube", 1, 8)
-        var best = ytCands.maxByOrNull { scoreCandidate(it, title, artist, expectedMs) }
+        val ytCands = searchMedia(q, "youtube", 1, 8).filter { !it.isLive }
+        var best: MediaItem? = ytCands.maxByOrNull { scoreCandidate(it, title, artist, expectedMs) }
         var bestScore = best?.let { scoreCandidate(it, title, artist, expectedMs) } ?: -9999.0
-        if (best == null || bestScore < 45.0) {
-            val scCands = searchMedia("$artist $title".trim(), "soundcloud", 1, 4)
-            for (sc in scCands) {
-                val s = scoreCandidate(sc, title, artist, expectedMs)
-                if (s > bestScore) {
-                    bestScore = s
-                    best = sc
-                }
+
+        val expText = "$artist $title"
+        val strongStudio = best != null &&
+            unwantedVariantPenalty("${best.title} ${best.sourceTitle}", expText) <= 0.0 &&
+            (expectedMs <= 0L || (best.durationMs > 0L && kotlin.math.abs(best.durationMs - expectedMs) <= 8_000L)) &&
+            bestScore >= 100.0
+        if (strongStudio) return best
+
+        val extraCands = java.util.Collections.synchronizedList(mutableListOf<MediaItem>())
+        val latch = CountDownLatch(2)
+        val exec = Executors.newFixedThreadPool(2)
+        exec.execute {
+            try { extraCands.addAll(searchMedia("$artist $title official audio".trim(), "youtube", 1, 6)) }
+            finally { latch.countDown() }
+        }
+        exec.execute {
+            try { extraCands.addAll(searchMedia("$artist $title".trim(), "soundcloud", 1, 6)) }
+            finally { latch.countDown() }
+        }
+        latch.await(20, TimeUnit.SECONDS)
+        exec.shutdown()
+
+        for (cand in extraCands) {
+            if (cand.isLive) continue
+            val s = scoreCandidate(cand, title, artist, expectedMs)
+            if (s > bestScore) {
+                bestScore = s
+                best = cand
             }
         }
         return best
@@ -406,7 +429,7 @@ class AmorikMedia(
             .replace("open.spotify.com/artist/", "open.spotify.com/embed/artist/")
             .replace("open.spotify.com/track/", "open.spotify.com/embed/track/")
             .substringBefore("?")
-        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.12").build()
+        val req = Request.Builder().url(embedUrl).header("User-Agent", "AmorikFM/2.1.13").build()
         val html = http.newCall(req).execute().use { it.body?.string() ?: "" }
         val nextRegex = Regex("""<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
         val jsonRaw = nextRegex.find(html)?.groupValues?.get(1)
@@ -538,7 +561,7 @@ class AmorikMedia(
         val req = Request.Builder()
             .url("https://api-partner.spotify.com/pathfinder/v2/query")
             .header("Authorization", "Bearer $token")
-            .header("User-Agent", "AmorikFM/2.1.12")
+            .header("User-Agent", "AmorikFM/2.1.13")
             .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         val pfClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
@@ -706,7 +729,7 @@ class AmorikMedia(
     }
 
     private fun fetchYandexJson(url: String): JSONObject {
-        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.12").header("Accept", "application/json").build()
+        val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.13").header("Accept", "application/json").build()
         val ymClient = http.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
         ymClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -728,7 +751,7 @@ class AmorikMedia(
                 try {
                     val body = FormBody.Builder().add("track-ids", chunk.joinToString(",")).build()
                     val req = Request.Builder().url("https://api.music.yandex.net/tracks")
-                        .header("User-Agent", "AmorikFM/2.1.12").post(body).build()
+                        .header("User-Agent", "AmorikFM/2.1.13").post(body).build()
                     ymClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
                             val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("result")
@@ -872,6 +895,16 @@ class AmorikMedia(
         val uploader = item.uploaderName ?: plat
         val (artist, title) = splitArtistTitle(rawTitle, uploader)
         val thumb = item.thumbnails.maxByOrNull { it.width }?.url
+        val titleLow = rawTitle.lowercase()
+        val urlLow = (item.url ?: "").lowercase()
+        val liveBroadcastWords = listOf(
+            "прямой эфир", "прямая трансляция", "трансляция", "livestream", "live stream", "24/7", "radio live", "в эфире"
+        )
+        val isLive = item.streamType == StreamType.LIVE_STREAM ||
+            item.streamType == StreamType.AUDIO_LIVE_STREAM ||
+            "/live/" in urlLow ||
+            (plat == "youtube" && item.duration <= 0L) ||
+            liveBroadcastWords.any { it in titleLow }
         return MediaItem(
             platform = plat,
             sourceId = sha16(item.url ?: rawTitle),
@@ -882,7 +915,8 @@ class AmorikMedia(
             artist = artist,
             durationMs = (item.duration.coerceAtLeast(0L)) * 1000L,
             thumbnail = thumb,
-            viewCount = item.viewCount.coerceAtLeast(0L)
+            viewCount = item.viewCount.coerceAtLeast(0L),
+            isLive = isLive
         )
     }
 
@@ -967,11 +1001,13 @@ class AmorikMedia(
         if (!badUrl.isNullOrBlank()) seen.add(badUrl)
         val ytCands = mutableListOf<MediaItem>()
         for (item in ytRes) {
+            if (item.isLive) continue
             val u = item.sourceUrl
             if (!u.isNullOrBlank() && seen.add(u)) ytCands.add(item)
         }
         val scCands = mutableListOf<MediaItem>()
         for (item in scRes) {
+            if (item.isLive) continue
             val u = item.sourceUrl
             if (!u.isNullOrBlank() && seen.add(u)) scCands.add(item)
         }
@@ -1175,53 +1211,119 @@ class AmorikMedia(
 
         val phrases = listOf(
             "sped up", "speed up", "1 hour", "10 hours", "bass boosted",
-            "live at", "live @", "tiny desk", "colors show", "без слов",
-            "no vocals", "without vocals", "off vocal", "backing track", "type beat", "живой звук"
+            "live at", "live @", "live from", "live session", "live performance", "live version",
+            "live lounge", "bbc radio", "tiny desk", "colors show", "без слов", "без голоса",
+            "no vocals", "without vocals", "off vocal", "backing track", "type beat",
+            "живой звук", "живое выступление", "прямой эфир", "прямая трансляция",
+            "live stream", "24/7", "cover by", "кавер на", "vocal cover", "guitar cover",
+            "drum cover", "piano cover", "bass cover", "russian cover", "русский кавер",
+            "на русском", "на пианино", "на гитаре", "in the style of", "made famous by",
+            "ai cover", "ai version", "ai версия", "piano version", "guitar version", "music box"
         )
         val words = listOf(
-            "slowed", "reverb", "nightcore", "8d", "karaoke", "reaction", "loop",
-            "cover", "remix", "live", "acoustic", "instrumental", "piano", "guitar",
-            "tutorial", "minus", "минус", "минусовка", "караоке", "реакция",
-            "кавер", "ремикс", "лайв", "концерт", "concert", "выступление",
-            "festival", "фестиваль", "unplugged", "session", "инструментал",
-            "акустика", "acapella", "акапелла", "акапела"
+            "slowed", "reverb", "nightcore", "8d", "pitched", "karaoke", "reaction", "loop",
+            "cover", "tribute", "parody", "remix", "mashup", "bootleg", "live", "livestream",
+            "stream", "acoustic", "instrumental", "piano", "guitar", "orchestral", "chiptune",
+            "lullaby", "tutorial", "chords", "tabs", "teaser", "trailer", "fanmade",
+            "minus", "минус", "минусовка", "караоке", "реакция",
+            "кавер", "перепевка", "пародия", "трибьют", "ремикс", "мэшап",
+            "лайв", "концерт", "concert", "выступление", "festival", "фестиваль",
+            "tour", "квартирник", "unplugged", "session", "трансляция", "эфир", "стрим",
+            "радио", "инструментал", "инструментальная", "акустика", "acapella", "акапелла",
+            "акапела", "разбор", "аккорды", "табы", "тизер", "трейлер", "нейросеть"
         )
         var penalty = 0.0
         for (p in phrases) {
-            if (p in candLow && p !in expLow) penalty += 70.0
+            if (p in candLow && p !in expLow) penalty += 145.0
         }
         for (w in words) {
-            if (w in candTokens && w !in expTokens) penalty += 60.0
+            if (w in candTokens && w !in expTokens) penalty += 125.0
         }
         return penalty
     }
 
     private fun reorderSearchResults(items: List<MediaItem>, query: String): List<MediaItem> {
         if (items.size <= 1) return items
-        return items.sortedBy { if (unwantedVariantPenalty("${it.title} ${it.sourceTitle}", query) > 0.0) 1 else 0 }
+        return items.sortedBy {
+            when {
+                it.isLive -> 2
+                unwantedVariantPenalty("${it.title} ${it.sourceTitle}", query) > 0.0 -> 1
+                else -> 0
+            }
+        }
     }
 
     private fun scoreCandidate(c: MediaItem, wantTitle: String, wantArtist: String, expectedMs: Long): Double {
+        if (c.isLive) return -10_000.0
         var score = 0.0
+        val tokenRe = Regex("[0-9a-zа-яё]+")
         val candTitle = "${c.title} ${c.sourceTitle}".lowercase()
         val candArtist = c.artist.lowercase()
-        val hay = "$candArtist $candTitle"
+        val candUploader = c.uploader.lowercase()
+        val candUrl = (c.sourceUrl ?: "").lowercase()
+        val hay = "$candUploader $candArtist $candTitle"
         val wTitle = wantTitle.lowercase()
         val wArtist = wantArtist.lowercase()
-        if (wTitle.isNotEmpty() && wTitle in hay) score += 28.0
-        if (wArtist.isNotEmpty() && wArtist in hay) score += 22.0
-        if (candArtist.endsWith("- topic")) score += 30.0
-        if ("official audio" in candTitle || "(audio)" in candTitle) score += 14.0
-        if (expectedMs > 0 && c.durationMs > 0) {
-            val diffSec = kotlin.math.abs(expectedMs - c.durationMs) / 1000.0
-            val expSec = expectedMs / 1000.0
-            if (expSec >= 1200.0 && diffSec <= expSec * 0.06) {
-                score += 24.0
+        val expText = "$wArtist $wTitle"
+
+        if ("/shorts/" in candUrl && (expectedMs <= 0L || expectedMs > 45_000L)) {
+            score -= 250.0
+        }
+
+        if (expectedMs > 0L) {
+            if (c.durationMs <= 0L) {
+                score -= 180.0
             } else {
-                score += (26.0 - diffSec).coerceAtLeast(-35.0)
+                val diffSec = kotlin.math.abs(expectedMs - c.durationMs) / 1000.0
+                val expSec = expectedMs / 1000.0
+                score += when {
+                    expSec >= 1200.0 && diffSec <= expSec * 0.06 -> 55.0
+                    diffSec <= 3.0 -> 70.0
+                    diffSec <= 8.0 -> 48.0
+                    diffSec <= 15.0 -> 20.0
+                    diffSec <= 30.0 -> -20.0
+                    diffSec <= 60.0 -> -90.0
+                    else -> -220.0
+                }
+            }
+        } else if (c.durationMs > 720_000L && "mix" !in expText && "concert" !in expText && "час" !in expText) {
+            score -= 140.0
+        }
+
+        val titleTokens = tokenRe.findAll(wTitle).map { it.value }.toSet()
+        val artistTokens = tokenRe.findAll(wArtist).map { it.value }.toSet()
+        val hayTokens = tokenRe.findAll(hay).map { it.value }.toSet()
+        val upTokens = tokenRe.findAll(candUploader).map { it.value }.toSet()
+
+        if (candUploader.endsWith("- topic") || candArtist.endsWith("- topic")) {
+            score += 55.0
+        } else if (artistTokens.isNotEmpty() && artistTokens.any { it in upTokens }) {
+            score += 20.0
+        }
+        if ("official audio" in candTitle || "(audio)" in candTitle || "[audio]" in candTitle) {
+            score += 24.0
+        } else if ("lyric" in candTitle || "текст" in candTitle) {
+            score += 8.0
+        }
+        if (("official video" in candTitle || "official music video" in candTitle) && "audio" !in candTitle) {
+            score -= 8.0
+        }
+
+        if (titleTokens.isNotEmpty()) {
+            val hits = titleTokens.count { it in hayTokens }
+            score += (hits.toDouble() / titleTokens.size.toDouble()) * 42.0
+        } else if (wTitle.isNotEmpty() && wTitle in hay) {
+            score += 30.0
+        }
+        if (artistTokens.isNotEmpty()) {
+            val hits = artistTokens.count { it in hayTokens }
+            if (hits == 0) {
+                score -= 75.0
+            } else {
+                score += (hits.toDouble() / artistTokens.size.toDouble()) * 28.0
             }
         }
-        score -= unwantedVariantPenalty("${c.title} ${c.sourceTitle}", "$wantArtist $wantTitle")
+        score -= unwantedVariantPenalty("${c.title} ${c.sourceTitle}", expText)
         return score
     }
 
@@ -2240,7 +2342,7 @@ class AmorikMedia(
             if (art.isBlank() || cleanTitle.isBlank()) continue
             val lovhUrl = "https://api.lyrics.ovh/v1/${encPath(art)}/${encPath(cleanTitle)}"
             val txt = runCatching {
-                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.12").build()
+                val req = Request.Builder().url(lovhUrl).header("User-Agent", "AmorikFM/2.1.13").build()
                 http.newCall(req).execute().use { r ->
                     if (!r.isSuccessful) null
                     else JSONObject(r.body?.string() ?: "{}").optString("lyrics", "").trim().takeIf { it.isNotEmpty() }
@@ -2278,7 +2380,7 @@ class AmorikMedia(
         var url = "https://lrclib.net/api/get?track_name=${encParam(title)}&artist_name=${encParam(artist)}"
         if (durationMs > 0) url += "&duration=${maxOf(1L, durationMs / 1000L)}"
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.12").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.13").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) null else lrclibJsonToResult(JSONObject(r.body?.string() ?: "{}"))
             }
@@ -2287,7 +2389,7 @@ class AmorikMedia(
 
     private fun fetchLrclibSearch(url: String, wantTitle: String, wantArtist: String, durationMs: Long): JSONObject? {
         return runCatching {
-            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.12").build()
+            val req = Request.Builder().url(url).header("User-Agent", "AmorikFM/2.1.13").build()
             http.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null
                 val arr = JSONArray(r.body?.string() ?: "[]")

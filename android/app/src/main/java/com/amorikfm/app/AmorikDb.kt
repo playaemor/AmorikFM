@@ -59,6 +59,7 @@ class AmorikDb(
                 is_explicit INTEGER NOT NULL DEFAULT 0,
                 is_liked INTEGER NOT NULL DEFAULT 0,
                 play_count INTEGER NOT NULL DEFAULT 0,
+                listened_ms INTEGER NOT NULL DEFAULT 0,
                 last_played_at TEXT,
                 added_at TEXT NOT NULL,
                 lyrics TEXT,
@@ -105,6 +106,7 @@ class AmorikDb(
         if ("spotify_uri" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN spotify_uri TEXT")
         if ("lyrics" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN lyrics TEXT")
         if ("lyrics_synced" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN lyrics_synced TEXT")
+        if ("listened_ms" !in trackCols) db.execSQL("ALTER TABLE tracks ADD COLUMN listened_ms INTEGER NOT NULL DEFAULT 0")
 
         val plCols = mutableSetOf<String>()
         db.rawQuery("PRAGMA table_info(playlists)", null).use { c ->
@@ -254,6 +256,7 @@ class AmorikDb(
             .put("is_explicit", c.getInt(c.getColumnIndexOrThrow("is_explicit")) == 1)
             .put("is_liked", c.getInt(c.getColumnIndexOrThrow("is_liked")) == 1)
             .put("play_count", c.getLong(c.getColumnIndexOrThrow("play_count")))
+            .put("listened_ms", c.getColumnIndex("listened_ms").let { if (it >= 0 && !c.isNull(it)) c.getLong(it) else 0L })
             .put("last_played_at", c.getStringOrNull("last_played_at") ?: JSONObject.NULL)
             .put("added_at", c.getString(c.getColumnIndexOrThrow("added_at")))
             .put("has_lyrics", hasLyrics)
@@ -688,6 +691,122 @@ class AmorikDb(
             arrayOf(utcNow(), id)
         )
         return getTrack(id)
+    }
+
+    @Synchronized
+    fun addListenMs(id: Long, deltaMs: Long): JSONObject? {
+        val clamped = deltaMs.coerceIn(0L, 600_000L)
+        if (clamped > 0L) {
+            writableDatabase.execSQL(
+                "UPDATE tracks SET listened_ms = COALESCE(listened_ms, 0) + ?, last_played_at = COALESCE(last_played_at, ?) WHERE id = ?",
+                arrayOf(clamped, utcNow(), id)
+            )
+        }
+        return getTrack(id)
+    }
+
+    @Synchronized
+    fun getListeningStats(): JSONObject {
+        val db = readableDatabase
+        var totalPlays = 0L
+        var playedTracks = 0L
+        var totalTracks = 0L
+        var totalListenedMs = 0L
+        db.rawQuery(
+            """
+            SELECT
+                COALESCE(SUM(COALESCE(play_count, 0)), 0),
+                COALESCE(SUM(CASE WHEN COALESCE(play_count, 0) > 0 THEN 1 ELSE 0 END), 0),
+                COUNT(*),
+                COALESCE(SUM(
+                    CASE
+                        WHEN COALESCE(listened_ms, 0) > 0 THEN listened_ms
+                        ELSE COALESCE(play_count, 0) * COALESCE(duration_ms, 0)
+                    END
+                ), 0)
+            FROM tracks
+            """.trimIndent(),
+            null
+        ).use { c ->
+            if (c.moveToFirst()) {
+                totalPlays = c.getLong(0)
+                playedTracks = c.getLong(1)
+                totalTracks = c.getLong(2)
+                totalListenedMs = c.getLong(3)
+            }
+        }
+
+        val topTracks = JSONArray()
+        db.rawQuery(
+            """
+            SELECT * FROM tracks
+            WHERE COALESCE(play_count, 0) > 0 OR COALESCE(listened_ms, 0) > 0
+            ORDER BY COALESCE(play_count, 0) DESC, COALESCE(listened_ms, 0) DESC, COALESCE(last_played_at, '') DESC, id DESC
+            LIMIT 25
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) topTracks.put(trackFromCursor(c))
+        }
+
+        val recentTracks = JSONArray()
+        db.rawQuery(
+            """
+            SELECT * FROM tracks
+            WHERE last_played_at IS NOT NULL AND TRIM(last_played_at) != ''
+            ORDER BY last_played_at DESC, id DESC
+            LIMIT 12
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) recentTracks.put(trackFromCursor(c))
+        }
+
+        val topArtists = JSONArray()
+        db.rawQuery(
+            """
+            SELECT
+                MIN(artist) AS artist_name,
+                COALESCE(SUM(COALESCE(play_count, 0)), 0) AS plays,
+                COALESCE(SUM(
+                    CASE
+                        WHEN COALESCE(listened_ms, 0) > 0 THEN listened_ms
+                        ELSE COALESCE(play_count, 0) * COALESCE(duration_ms, 0)
+                    END
+                ), 0) AS total_ms,
+                COUNT(*) AS tracks_cnt
+            FROM tracks
+            WHERE COALESCE(play_count, 0) > 0 OR COALESCE(listened_ms, 0) > 0
+            GROUP BY LOWER(TRIM(artist))
+            ORDER BY plays DESC, total_ms DESC, tracks_cnt DESC
+            LIMIT 12
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                topArtists.put(
+                    JSONObject()
+                        .put("artist", c.getString(0) ?: "Неизвестный")
+                        .put("play_count", c.getLong(1))
+                        .put("listened_ms", c.getLong(2))
+                        .put("track_count", c.getLong(3))
+                )
+            }
+        }
+
+        return JSONObject()
+            .put("total_plays", totalPlays)
+            .put("played_tracks", playedTracks)
+            .put("total_tracks", totalTracks)
+            .put("total_listened_ms", totalListenedMs)
+            .put("top_tracks", topTracks)
+            .put("recent_tracks", recentTracks)
+            .put("top_artists", topArtists)
+    }
+
+    @Synchronized
+    fun resetListeningStats() {
+        writableDatabase.execSQL("UPDATE tracks SET play_count = 0, listened_ms = 0, last_played_at = NULL")
     }
 
     @Synchronized
