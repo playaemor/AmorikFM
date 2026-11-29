@@ -290,8 +290,10 @@ class AmorikMedia(
         if (yaArr != null) {
             for (i in 0 until yaArr.length()) {
                 val a = yaArr.optJSONObject(i) ?: continue
-                val id = a.optString("id", "").ifBlank { a.optLong("id", 0L).takeIf { it > 0 }?.toString() ?: continue }
-                val title = a.optString("title", "").trim().ifEmpty { continue }
+                val idRaw = a.optString("id", "").trim()
+                val id = if (idRaw.isNotEmpty()) idRaw else (a.optLong("id", 0L).takeIf { it > 0 }?.toString() ?: continue)
+                val title = a.optString("title", "").trim()
+                if (title.isEmpty()) continue
                 val artist = a.optJSONArray("artists")?.let { arr ->
                     (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optString("name")?.trim()?.takeIf { n -> n.isNotEmpty() } }.joinToString(", ")
                 }?.ifEmpty { null } ?: "Неизвестный исполнитель"
@@ -320,9 +322,11 @@ class AmorikMedia(
             for (i in 0 until itArr.length()) {
                 val a = itArr.optJSONObject(i) ?: continue
                 val cid = a.optLong("collectionId", 0L).takeIf { it > 0 }?.toString() ?: continue
-                val title = a.optString("collectionName", "").trim().ifEmpty { continue }
-                val artist = a.optString("artistName", "").trim().ifEmpty { continue }
-                val year = a.optString("releaseDate", "").take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
+                val title = a.optString("collectionName", "").trim()
+                if (title.isEmpty()) continue
+                val artist = a.optString("artistName", "").trim()
+                if (artist.isEmpty()) continue
+                val year = a.optString("releaseDate", "").take(4).takeIf { it.length == 4 && it.all { ch -> ch.isDigit() } }
                 val cov = a.optString("artworkUrl100", "").takeIf { it.startsWith("http") }?.replace("100x100bb", "600x600bb")
                 val trackCount = a.optInt("trackCount", 0)
                 val url = a.optString("collectionViewUrl", "").ifBlank { "https://music.apple.com/album/$cid" }
@@ -374,10 +378,11 @@ class AmorikMedia(
                     albumTitle = r.optString("collectionName", albumTitle).ifBlank { albumTitle }
                     albumArtist = r.optString("artistName", albumArtist).ifBlank { albumArtist }
                     coverUrl = r.optString("artworkUrl100", "").takeIf { it.startsWith("http") }?.replace("100x100bb", "600x600bb")
-                    releaseYear = r.optString("releaseDate", "").take(4).takeIf { it.length == 4 && it.all(Char::isDigit) }
+                    releaseYear = r.optString("releaseDate", "").take(4).takeIf { it.length == 4 && it.all { ch -> ch.isDigit() } }
                 }
                 "track" -> {
-                    val title = r.optString("trackName", "").trim().ifEmpty { continue }
+                    val title = r.optString("trackName", "").trim()
+                    if (title.isEmpty()) continue
                     val artist = r.optString("artistName", albumArtist).trim().ifEmpty { albumArtist }
                     val dur = r.optLong("trackTimeMillis", 0L)
                     val thumb = r.optString("artworkUrl100", "").takeIf { it.startsWith("http") }?.replace("100x100bb", "600x600bb") ?: coverUrl
@@ -741,7 +746,7 @@ class AmorikMedia(
 
         val isSpAlbum = isPlaylist && "/album/" in url.lowercase()
         val spYear = entity.optJSONObject("releaseDate")?.optString("isoString", "")?.take(4)
-            ?.takeIf { it.length == 4 && it.all(Char::isDigit) }
+            ?.takeIf { it.length == 4 && it.all { ch -> ch.isDigit() } }
         return JSONObject()
             .put("kind", if (isSpAlbum) "album" else if (isPlaylist) "playlist" else "track")
             .put("platform", "spotify")
@@ -2265,12 +2270,12 @@ class AmorikMedia(
                 .build()
             val bodyStr = http.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.string() else null
-            } ?: return null
+            } ?: return@runCatching null
             val root = JSONObject(bodyStr)
-            val ac = root.optJSONObject("playerConfig")?.optJSONObject("audioConfig") ?: return null
+            val ac = root.optJSONObject("playerConfig")?.optJSONObject("audioConfig") ?: return@runCatching null
             val v = if (ac.has("loudnessDb")) ac.optDouble("loudnessDb")
             else if (ac.has("perceptualLoudnessDb")) ac.optDouble("perceptualLoudnessDb")
-            else return null
+            else return@runCatching null
             v.takeIf { !it.isNaN() && !it.isInfinite() }
         }.getOrNull()
     }
@@ -2281,8 +2286,8 @@ class AmorikMedia(
                 arrayOf("-hide_banner", "-t", "45", "-i", file.absolutePath, "-af", "volumedetect", "-f", "null", "-")
             )
             val logs = session.allLogsAsString ?: ""
-            val m = Regex("""mean_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB""").find(logs) ?: return null
-            val meanDb = m.groupValues[1].toDoubleOrNull() ?: return null
+            val m = Regex("""mean_volume:\s*([-+]?\d+(?:\.\d+)?)\s*dB""").find(logs) ?: return@runCatching null
+            val meanDb = m.groupValues[1].toDoubleOrNull() ?: return@runCatching null
             (meanDb - (-16.0)).coerceIn(-16.0, 14.0)
         }.getOrNull()
     }
