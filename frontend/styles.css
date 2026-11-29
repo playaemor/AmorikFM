@@ -3088,6 +3088,7 @@ body.perf-mode .lyrics-stage {
 }
 
 /* Mobile / touch interaction: instant 1-tap feedback without sticky desktop hover */
+html.is-touch-device body,
 html.is-touch-device .track-row,
 html.is-touch-device .feed-thumb-wrap,
 html.is-touch-device .search-result-card,

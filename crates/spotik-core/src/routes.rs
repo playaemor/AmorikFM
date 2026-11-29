@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
@@ -392,6 +392,14 @@ async fn stream_target(
             }
             let status = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::OK);
+            let is_mp4 = info.mime.starts_with("audio/mp4");
+            let starts_at_zero = status == StatusCode::OK
+                || resp
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|cr| cr.trim().starts_with("bytes 0-"))
+                    .unwrap_or(false);
             let mut builder = Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, info.mime)
@@ -404,11 +412,78 @@ async fn stream_target(
             if let Some(cr) = resp.headers().get(header::CONTENT_RANGE) {
                 builder = builder.header(header::CONTENT_RANGE, cr);
             }
-            Ok(builder
-                .body(Body::from_stream(resp.bytes_stream()))
-                .unwrap())
+            let body = if is_mp4 && starts_at_zero {
+                let (reader, mut writer) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut patched = false;
+                    let mut head_buf: Vec<u8> = Vec::with_capacity(16);
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        if !patched {
+                            head_buf.extend_from_slice(&chunk);
+                            if head_buf.len() < 12 {
+                                continue;
+                            }
+                            crate::media::patch_ftyp_dash_header(&mut head_buf);
+                            patched = true;
+                            if writer.write_all(&head_buf).await.is_err() {
+                                return;
+                            }
+                            head_buf.clear();
+                        } else if writer.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    if !head_buf.is_empty() {
+                        crate::media::patch_ftyp_dash_header(&mut head_buf);
+                        let _ = writer.write_all(&head_buf).await;
+                    }
+                    let _ = writer.shutdown().await;
+                });
+                Body::from_stream(ReaderStream::with_capacity(reader, 64 * 1024))
+            } else {
+                Body::from_stream(resp.bytes_stream())
+            };
+            Ok(builder.body(body).unwrap())
         }
     }
+}
+
+async fn open_file_slice_body(
+    mut file: tokio::fs::File,
+    file_size: u64,
+    start: u64,
+    len: u64,
+    mime_type: &str,
+) -> Result<Body, AppError> {
+    if mime_type.starts_with("audio/mp4") && start < 12 && file_size >= 12 {
+        let mut head = [0u8; 12];
+        file.seek(SeekFrom::Start(0)).await?;
+        if file.read_exact(&mut head).await.is_ok() && &head[4..12] == b"ftypdash" {
+            crate::media::patch_ftyp_dash_header(&mut head);
+            let prefix_end = (start + len).min(12) as usize;
+            let prefix = head[start as usize..prefix_end].to_vec();
+            let rem_start = prefix_end as u64;
+            let rem_len = len.saturating_sub(prefix.len() as u64);
+            file.seek(SeekFrom::Start(rem_start)).await?;
+            let (reader, mut writer) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                if writer.write_all(&prefix).await.is_err() {
+                    return;
+                }
+                if rem_len > 0 {
+                    let mut limited = file.take(rem_len);
+                    if tokio::io::copy(&mut limited, &mut writer).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = writer.shutdown().await;
+            });
+            return Ok(Body::from_stream(ReaderStream::with_capacity(reader, 64 * 1024)));
+        }
+    }
+    file.seek(SeekFrom::Start(start)).await?;
+    let limited = file.take(len);
+    Ok(Body::from_stream(ReaderStream::with_capacity(limited, 64 * 1024)))
 }
 
 async fn stream_file_range(
@@ -463,10 +538,8 @@ async fn stream_file_range(
 
         let end = end.min(file_size - 1);
         let len = end - start + 1;
-        let mut file = tokio::fs::File::open(file_path).await?;
-        file.seek(SeekFrom::Start(start)).await?;
-        let limited = file.take(len);
-        let stream = ReaderStream::with_capacity(limited, 64 * 1024);
+        let file = tokio::fs::File::open(file_path).await?;
+        let body = open_file_slice_body(file, file_size, start, len, mime_type).await?;
 
         return Ok(Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
@@ -475,18 +548,18 @@ async fn stream_file_range(
             .header(header::CONTENT_LENGTH, len.to_string())
             .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{file_size}"))
             .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from_stream(stream))
+            .body(body)
             .unwrap());
     }
 
     let file = tokio::fs::File::open(file_path).await?;
-    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+    let body = open_file_slice_body(file, file_size, 0, file_size, mime_type).await?;
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, file_size.to_string())
-        .body(Body::from_stream(stream))
+        .body(body)
         .unwrap())
 }
 

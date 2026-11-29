@@ -10,7 +10,7 @@ chrono = { version = "0.4", features = ["clock", "serde"] }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart", "gzip"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }

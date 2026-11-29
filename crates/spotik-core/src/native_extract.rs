@@ -16,13 +16,65 @@ use crate::media::{
     MediaService, RemoteStreamInfo, StreamTarget, LIVE_BROADCAST_PHRASES, UA,
 };
 
+const YT_VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const YT_ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 const YT_ANDROID_UA: &str = "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip";
 
 static SC_CLIENT_ID_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static YT_VISITOR_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 
 fn sc_cache_lock() -> &'static Mutex<Option<(String, Instant)>> {
     SC_CLIENT_ID_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn yt_visitor_lock() -> &'static Mutex<Option<(String, Instant)>> {
+    YT_VISITOR_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+async fn yt_get_visitor_data(http: &Client, video_id: &str, force_refresh: bool) -> String {
+    let lock = yt_visitor_lock();
+    {
+        let mut guard = lock.lock().await;
+        if force_refresh {
+            *guard = None;
+        } else if let Some((vd, ts)) = guard.as_ref() {
+            if ts.elapsed() < Duration::from_secs(20 * 60) && !vd.is_empty() {
+                return vd.clone();
+            }
+        }
+    }
+
+    let watch_url = if video_id.trim().is_empty() {
+        "https://www.youtube.com/".to_string()
+    } else {
+        format!("https://www.youtube.com/watch?v={video_id}&bpctr=9999999999&has_verified=1")
+    };
+
+    let mut found = String::new();
+    if let Ok(resp) = http
+        .get(&watch_url)
+        .header("User-Agent", UA)
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI")
+        .send()
+        .await
+    {
+        if let Ok(html) = resp.text().await {
+            static VD_RE: OnceLock<Regex> = OnceLock::new();
+            let vd_re = VD_RE.get_or_init(|| {
+                Regex::new(r#"(?:"VISITOR_DATA"|"visitorData")\s*:\s*"([^"]{16,})""#).unwrap()
+            });
+            if let Some(caps) = vd_re.captures(&html) {
+                found = caps[1].to_string();
+            }
+        }
+    }
+
+    if !found.is_empty() {
+        let mut guard = lock.lock().await;
+        *guard = Some((found.clone(), Instant::now()));
+    }
+    found
 }
 
 pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
@@ -260,8 +312,75 @@ pub async fn native_yt_search(
     Ok(out)
 }
 
+async fn call_yt_visionos(
+    http: &Client,
+    video_id: &str,
+    visitor_data: &str,
+) -> Result<(Value, &'static str), AppError> {
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "VISIONOS",
+                "clientVersion": "1.02",
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1",
+                "userAgent": YT_VISIONOS_UA,
+                "osName": "visionOS",
+                "osVersion": "26.5.23O471",
+                "hl": "en",
+                "timeZone": "UTC",
+                "utcOffsetMinutes": 0
+            }
+        },
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    let mut req = http
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("User-Agent", YT_VISIONOS_UA)
+        .header("X-Youtube-Client-Name", "101")
+        .header("X-Youtube-Client-Version", "1.02")
+        .header("Origin", "https://www.youtube.com");
+    if !visitor_data.is_empty() {
+        req = req.header("X-Goog-Visitor-Id", visitor_data);
+    }
+    let resp = req.json(&body).send().await?;
+    if !resp.status().is_success() {
+        return Err(AppError::bad_gateway(format!(
+            "YouTube player (VISIONOS) HTTP {}",
+            resp.status()
+        )));
+    }
+    let val: Value = resp.json().await?;
+    let status = val["playabilityStatus"]["status"].as_str().unwrap_or("");
+    if status == "OK" && val["streamingData"].is_object() {
+        return Ok((val, YT_VISIONOS_UA));
+    }
+    let reason = val["playabilityStatus"]["reason"]
+        .as_str()
+        .unwrap_or("Видео недоступно");
+    Err(AppError::bad_gateway(reason.to_string()))
+}
+
 async fn yt_player_json(http: &Client, video_id: &str) -> Result<(Value, &'static str), AppError> {
-    let clients: [(&str, &str, &str, &str, &str, &str); 2] = [
+    let mut vd = yt_get_visitor_data(http, video_id, false).await;
+    match call_yt_visionos(http, video_id, &vd).await {
+        Ok(ok) => return Ok(ok),
+        Err(first_err) => {
+            // If cached visitorData expired or was rejected, refresh from watch page once
+            let fresh_vd = yt_get_visitor_data(http, video_id, true).await;
+            if !fresh_vd.is_empty() && fresh_vd != vd {
+                vd = fresh_vd;
+                if let Ok(ok) = call_yt_visionos(http, video_id, &vd).await {
+                    return Ok(ok);
+                }
+            }
+            let _ = first_err;
+        }
+    }
+
+    let clients: [(&str, &str, &str, &str, &str, &str, Option<i32>); 2] = [
         (
             "ANDROID_VR",
             "1.60.19",
@@ -269,6 +388,7 @@ async fn yt_player_json(http: &Client, video_id: &str) -> Result<(Value, &'stati
             "Quest 3",
             "Android",
             "12L",
+            None,
         ),
         (
             "ANDROID",
@@ -277,34 +397,40 @@ async fn yt_player_json(http: &Client, video_id: &str) -> Result<(Value, &'stati
             "Pixel 8",
             "Android",
             "14",
+            Some(34),
         ),
     ];
 
     let mut last_err: Option<AppError> = None;
-    for (name, ver, ua, model, os_name, os_ver) in clients {
+    for (name, ver, ua, model, os_name, os_ver, sdk) in clients {
+        let mut client_obj = json!({
+            "clientName": name,
+            "clientVersion": ver,
+            "deviceModel": model,
+            "osName": os_name,
+            "osVersion": os_ver,
+            "hl": "ru",
+            "gl": "RU"
+        });
+        if let Some(sdk_ver) = sdk {
+            client_obj["androidSdkVersion"] = json!(sdk_ver);
+        }
+        if !vd.is_empty() {
+            client_obj["visitorData"] = json!(vd);
+        }
         let body = json!({
             "videoId": video_id,
-            "context": {
-                "client": {
-                    "clientName": name,
-                    "clientVersion": ver,
-                    "deviceModel": model,
-                    "osName": os_name,
-                    "osVersion": os_ver,
-                    "hl": "ru",
-                    "gl": "RU"
-                }
-            },
+            "context": { "client": client_obj },
             "contentCheckOk": true,
             "racyCheckOk": true
         });
-        match http
+        let mut req = http
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .header("User-Agent", ua)
-            .json(&body)
-            .send()
-            .await
-        {
+            .header("User-Agent", ua);
+        if !vd.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", &vd);
+        }
+        match req.json(&body).send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(val) = resp.json::<Value>().await {
                     let status = val["playabilityStatus"]["status"].as_str().unwrap_or("");
@@ -962,14 +1088,23 @@ pub async fn native_sc_resolve_audio(
     let encoded: String = url::form_urlencoded::byte_serialize(source_url.as_bytes()).collect();
     let api_url = format!("https://api-v2.soundcloud.com/resolve?url={encoded}");
     let (val, cid) = sc_get_json_with_cid(&media.http, &api_url).await?;
+    let track_auth = val["track_authorization"].as_str().unwrap_or("").trim().to_string();
     let transcodings = val["media"]["transcodings"]
         .as_array()
         .ok_or_else(|| AppError::bad_gateway("Нет потоков воспроизведения SoundCloud"))?;
 
-    let mut prog_mp3: Option<&str> = None;
-    let mut hls_mp3: Option<&str> = None;
-    let mut hls_mp4: Option<&str> = None;
-    let mut any_hls: Option<(&str, &str)> = None;
+    let build_tc_url = |base_url: &str| -> String {
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        if track_auth.is_empty() {
+            format!("{base_url}{sep}client_id={cid}")
+        } else {
+            let auth_enc: String = url::form_urlencoded::byte_serialize(track_auth.as_bytes()).collect();
+            format!("{base_url}{sep}client_id={cid}&track_authorization={auth_enc}")
+        }
+    };
+
+    let mut prog_candidates: Vec<&str> = Vec::new();
+    let mut hls_candidates: Vec<(i32, &str, &str)> = Vec::new();
 
     for t in transcodings {
         let Some(u) = t["url"].as_str().filter(|s| !s.is_empty()) else {
@@ -977,72 +1112,83 @@ pub async fn native_sc_resolve_audio(
         };
         let proto = t["format"]["protocol"].as_str().unwrap_or("");
         let mime = t["format"]["mime_type"].as_str().unwrap_or("").to_lowercase();
-        if proto == "progressive" && prog_mp3.is_none() {
-            prog_mp3 = Some(u);
-        } else if proto == "hls" {
-            if mime.contains("mpeg") && hls_mp3.is_none() {
-                hls_mp3 = Some(u);
-            } else if mime.contains("mp4") && hls_mp4.is_none() {
-                hls_mp4 = Some(u);
-            }
-            if any_hls.is_none() {
-                any_hls = Some((u, if mime.contains("mp4") { "m4a" } else { "mp3" }));
-            }
+        if proto == "progressive" {
+            prog_candidates.push(u);
+        } else if proto == "hls" && !mime.contains("mpegurl") {
+            let (prio, ext) = if mime.contains("mp4") {
+                (0, "m4a")
+            } else if mime.starts_with("audio/mpeg") {
+                (1, "mp3")
+            } else {
+                (2, "mp3")
+            };
+            hls_candidates.push((prio, u, ext));
         }
     }
+    hls_candidates.sort_by_key(|x| x.0);
 
-    if let Some(p_url) = prog_mp3 {
-        let sep = if p_url.contains('?') { '&' } else { '?' };
-        let resp = media
+    for p_url in prog_candidates {
+        if let Ok(resp) = media
             .http
-            .get(format!("{p_url}{sep}client_id={cid}"))
+            .get(build_tc_url(p_url))
             .header("User-Agent", UA)
             .send()
-            .await?;
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(direct) = v["url"].as_str().filter(|s| !s.is_empty()) {
-                    return Ok(StreamTarget::Remote(RemoteStreamInfo {
-                        url: direct.to_string(),
-                        mime: "audio/mpeg".to_string(),
-                        headers: HashMap::new(),
-                        expires_at: chrono::Utc::now() + chrono::Duration::hours(2),
-                    }));
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(direct) = v["url"].as_str().filter(|s| !s.is_empty()) {
+                        return Ok(StreamTarget::Remote(RemoteStreamInfo {
+                            url: direct.to_string(),
+                            mime: "audio/mpeg".to_string(),
+                            headers: HashMap::new(),
+                            expires_at: chrono::Utc::now() + chrono::Duration::hours(2),
+                        }));
+                    }
                 }
             }
         }
     }
 
-    let (hls_api, ext) = if let Some(u) = hls_mp3 {
-        (u, "mp3")
-    } else if let Some(u) = hls_mp4 {
-        (u, "m4a")
-    } else if let Some(pair) = any_hls {
-        pair
-    } else {
+    if hls_candidates.is_empty() {
         return Err(AppError::bad_gateway("Совместимый поток SoundCloud не найден"));
-    };
-
+    }
     if !allow_hls_download {
         return Err(AppError::bad_gateway("HLS stream requires segment cache"));
     }
 
-    let sep = if hls_api.contains('?') { '&' } else { '?' };
-    let meta_val: Value = media
-        .http
-        .get(format!("{hls_api}{sep}client_id={cid}"))
-        .header("User-Agent", UA)
-        .send()
-        .await?
-        .json()
-        .await?;
-    let m3u8_url = meta_val["url"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::bad_gateway("SoundCloud не вернул m3u8 ссылку"))?;
+    let mut last_err: Option<AppError> = None;
+    for (_, hls_api, ext) in hls_candidates {
+        let resp = match media
+            .http
+            .get(build_tc_url(hls_api))
+            .header("User-Agent", UA)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_err = Some(AppError::bad_gateway(format!("SoundCloud HLS HTTP {}", r.status())));
+                continue;
+            }
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
+        };
+        let Ok(meta_val) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(m3u8_url) = meta_val["url"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match sc_download_hls_to_file(&media.http, m3u8_url, dest_dir, stem, ext).await {
+            Ok((saved, mime)) => return Ok(StreamTarget::File(saved, mime)),
+            Err(e) => last_err = Some(e),
+        }
+    }
 
-    let (saved, mime) = sc_download_hls_to_file(&media.http, m3u8_url, dest_dir, stem, ext).await?;
-    Ok(StreamTarget::File(saved, mime))
+    Err(last_err.unwrap_or_else(|| AppError::bad_gateway("SoundCloud не вернул m3u8 ссылку")))
 }
 
 pub async fn native_download_audio_from_url(

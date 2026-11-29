@@ -18,6 +18,13 @@ use crate::error::AppError;
 
 pub(crate) const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/// Normalize MP4 `ftypdash` major brand to `iso6` in-place so Apple CoreMedia plays DASH/fMP4 audio cleanly.
+pub fn patch_ftyp_dash_header(buf: &mut [u8]) {
+    if buf.len() >= 12 && &buf[4..12] == b"ftypdash" {
+        buf[8..12].copy_from_slice(b"iso6");
+    }
+}
+
 const PENALTY_PHRASES: &[&str] = &[
     "sped up",
     "speed up",
@@ -2088,14 +2095,31 @@ impl MediaService {
             .map(String::from);
         let status = first.status();
         let tmp = dest_path.with_extension("part");
+        let is_mp4 = info.mime.starts_with("audio/mp4");
 
         // Single streaming fallback without buffering entire file in RAM
         if status.as_u16() == 200 {
             let mut resp = first;
             let file = tokio::fs::File::create(&tmp).await?;
             let mut writer = tokio::io::BufWriter::new(file);
+            let mut head_buf: Vec<u8> = Vec::with_capacity(16);
+            let mut head_done = !is_mp4;
             while let Some(chunk) = resp.chunk().await? {
-                writer.write_all(&chunk).await?;
+                if !head_done {
+                    head_buf.extend_from_slice(&chunk);
+                    if head_buf.len() >= 12 {
+                        patch_ftyp_dash_header(&mut head_buf);
+                        writer.write_all(&head_buf).await?;
+                        head_buf.clear();
+                        head_done = true;
+                    }
+                } else {
+                    writer.write_all(&chunk).await?;
+                }
+            }
+            if !head_buf.is_empty() {
+                patch_ftyp_dash_header(&mut head_buf);
+                writer.write_all(&head_buf).await?;
             }
             writer.flush().await?;
             drop(writer);
@@ -2104,7 +2128,10 @@ impl MediaService {
         }
 
         if status.as_u16() == 206 {
-            let first_bytes = first.bytes().await?;
+            let mut first_bytes = first.bytes().await?.to_vec();
+            if is_mp4 {
+                patch_ftyp_dash_header(&mut first_bytes);
+            }
             if let Some(total) = content_range
                 .as_deref()
                 .and_then(|cr| cr.split('/').nth(1))
@@ -4383,4 +4410,27 @@ pub(crate) fn vtt_to_lyrics_result(vtt: &str) -> Option<LyricsResult> {
         source: "Субтитры YouTube".to_string(),
         cached: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::patch_ftyp_dash_header;
+
+    #[test]
+    fn patches_ftypdash_in_place_without_touching_other_brands_or_short_slices() {
+        let mut dash = b"\x00\x00\x00\x18ftypdash\x00\x00\x00\x00iso6mp41".to_vec();
+        patch_ftyp_dash_header(&mut dash);
+        assert_eq!(&dash[4..12], b"ftypiso6");
+        assert_eq!(&dash[16..], b"iso6mp41");
+
+        let mut isom = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom".to_vec();
+        let orig_isom = isom.clone();
+        patch_ftyp_dash_header(&mut isom);
+        assert_eq!(isom, orig_isom);
+
+        let mut short = b"\x00\x00\x00\x18ftypd".to_vec();
+        let orig_short = short.clone();
+        patch_ftyp_dash_header(&mut short);
+        assert_eq!(short, orig_short);
+    }
 }

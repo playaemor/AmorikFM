@@ -1,10 +1,10 @@
 {
-  "version": "2.1.14",
-  "version_code": 16,
-  "tag": "v2.1.14",
-  "release_url": "https://github.com/playaemor/AmorikFM/releases/tag/v2.1.14",
-  "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.14/AmorikFM_Setup.exe",
-  "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.14/AmorikFM.apk",
-  "ios_ipa_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.14/AmorikFM.ipa",
-  "notes": "AmorikFM v2.1.14:\n• Нативное приложение для iPhone / iPad (AmorikFM.ipa для Sideloadly): встроенный Rust-сервер и SQLite прямо на устройстве без зависимости от ПК.\n• Автономный поиск и потоковое воспроизведение YouTube (M4A) и SoundCloud (MP3) на iOS без yt-dlp/ffmpeg, фоновый звук, экран блокировки / Пункт управления (Now Playing), импорт Spotify/Яндекс Музыки, тексты, статистика и отключение музыки при закрытии приложения.\n• Включает все исправления v2.1.13 для ПК и Android."
+  "version": "2.1.15",
+  "version_code": 17,
+  "tag": "v2.1.15",
+  "release_url": "https://github.com/playaemor/AmorikFM/releases/tag/v2.1.15",
+  "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.15/AmorikFM_Setup.exe",
+  "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.15/AmorikFM.apk",
+  "ios_ipa_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.15/AmorikFM.ipa",
+  "notes": "AmorikFM v2.1.15:\n• Исправлено воспроизведение треков на iPhone (iOS) и при отсутствии yt-dlp: обновлён встроенный экстрактор YouTube (VisionOS + visitorData), починен разбор потоков SoundCloud (HLS M4A / MP3) и нормализован заголовок MP4 (ftypiso6) для Apple AVPlayer.\n• Полностью отключено случайное приближение и отдаление (pinch-to-zoom и double-tap) внутри приложения на iPhone и iPad.\n• Включает все возможности v2.1.14 для ПК, Android и iOS."
 }

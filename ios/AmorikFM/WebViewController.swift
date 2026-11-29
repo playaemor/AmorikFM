@@ -16,7 +16,7 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, UIScrollViewDelegate {
     private let bgDark = UIColor(red: 14.0 / 255.0, green: 18.0 / 255.0, blue: 24.0 / 255.0, alpha: 1.0)
     private let playback = PlaybackController()
     private var webView: WKWebView?
@@ -67,6 +67,10 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
               return this._cachedState || '';
             }
           };
+          var preventZoom = function(e) { e.preventDefault(); };
+          document.addEventListener('gesturestart', preventZoom, { passive: false });
+          document.addEventListener('gesturechange', preventZoom, { passive: false });
+          document.addEventListener('gestureend', preventZoom, { passive: false });
         })();
         """
 
@@ -82,6 +86,11 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         wv.scrollView.backgroundColor = bgDark
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.bounces = false
+        wv.scrollView.bouncesZoom = false
+        wv.scrollView.minimumZoomScale = 1.0
+        wv.scrollView.maximumZoomScale = 1.0
+        wv.scrollView.pinchGestureRecognizer?.isEnabled = false
+        wv.scrollView.delegate = self
         wv.navigationDelegate = self
         wv.uiDelegate = self
         view.addSubview(wv)
@@ -226,6 +235,9 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
     // MARK: - WKNavigationDelegate & WKDownloadDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.scrollView.minimumZoomScale = 1.0
+        webView.scrollView.maximumZoomScale = 1.0
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
         guard let wrap = loaderWrap, !wrap.isHidden else { return }
         UIView.animate(withDuration: 0.18, animations: {
             wrap.alpha = 0
@@ -308,6 +320,16 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+    }
+
+    // MARK: - UIScrollViewDelegate
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        return nil
+    }
+
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        scrollView.pinchGestureRecognizer?.isEnabled = false
     }
 
     // MARK: - WKUIDelegate
