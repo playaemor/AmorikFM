@@ -26,6 +26,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import okhttp3.Request
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -89,6 +90,10 @@ class MainActivity : AppCompatActivity() {
                     val uri = request?.url ?: return false
                     if (uri.scheme == "http" && uri.host == "127.0.0.1") {
                         return false
+                    }
+                    if (uri.scheme.equals("amorikfm", ignoreCase = true)) {
+                        dispatchDeepLinkIntent(Intent(Intent.ACTION_VIEW, uri))
+                        return true
                     }
                     runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                     return true

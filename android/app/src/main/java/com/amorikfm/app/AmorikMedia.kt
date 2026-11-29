@@ -253,7 +253,7 @@ class AmorikMedia(
             }
         }
         val q = queries[pIdx % queries.size]
-        val list = searchMedia(q, platform, ((page - 1) / queries.size) + 1, 12)
+        val list = searchMedia(q, platform, (pIdx / queries.size) + 1, 12)
         return list.filter { !it.isLive }
     }
 
@@ -1858,7 +1858,7 @@ class AmorikMedia(
                     val updated = db.updateTrackMedia(trackId, audioFile = finalFile.name, audioMime = mime) ?: cur
                     if (exportMusic) runCatching { exportTrackToDeviceMusic(updated, finalFile) }
                     if (s.optBoolean("auto_download_video", false) && !s.optBoolean("data_saver", false) && !updated.optBoolean("is_video_cached", false)) {
-                        runCatching { return cacheTrackVideo(trackId) }
+                        return runCatching { cacheTrackVideo(trackId) }.getOrNull() ?: updated
                     }
                     return updated
                 }
@@ -1910,7 +1910,7 @@ class AmorikMedia(
                 runCatching { exportTrackToDeviceMusic(updated, savedFile) }
             }
             if (s.optBoolean("auto_download_video", false) && !ds && !updated.optBoolean("is_video_cached", false)) {
-                runCatching { return cacheTrackVideo(trackId) }
+                return runCatching { cacheTrackVideo(trackId) }.getOrNull() ?: updated
             }
             return updated
         }
@@ -2263,14 +2263,15 @@ class AmorikMedia(
                 .header("User-Agent", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1)")
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                val root = JSONObject(resp.body?.string() ?: "{}")
-                val ac = root.optJSONObject("playerConfig")?.optJSONObject("audioConfig") ?: return null
-                if (ac.has("loudnessDb")) ac.optDouble("loudnessDb")
-                else if (ac.has("perceptualLoudnessDb")) ac.optDouble("perceptualLoudnessDb")
-                else null
-            }?.takeIf { !it.isNaN() && !it.isInfinite() }
+            val bodyStr = http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.string() else null
+            } ?: return null
+            val root = JSONObject(bodyStr)
+            val ac = root.optJSONObject("playerConfig")?.optJSONObject("audioConfig") ?: return null
+            val v = if (ac.has("loudnessDb")) ac.optDouble("loudnessDb")
+            else if (ac.has("perceptualLoudnessDb")) ac.optDouble("perceptualLoudnessDb")
+            else return null
+            v.takeIf { !it.isNaN() && !it.isInfinite() }
         }.getOrNull()
     }
 
