@@ -52,7 +52,7 @@ jobs:
       - name: Build Inno Setup installer
         shell: pwsh
         run: |
-          $ver = "2.1.13"
+          $ver = "2.1.14"
           if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $ver = $matches[1] }
           $root = (Get-Location).Path
           $lines = @(
@@ -179,9 +179,66 @@ jobs:
           name: android-apk
           path: AmorikFM.apk
 
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain for iOS
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo (iOS)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-ios-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+
+      - name: Build Rust iOS static library
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        run: cargo build --release --target aarch64-apple-ios -p amorik-ios
+
+      - name: Generate Xcode project and stage static library
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          mkdir -p ios/Libs
+          cp target/aarch64-apple-ios/release/libamorik_ios.a ios/Libs/libamorik_ios.a
+          cd ios
+          xcodegen generate
+
+      - name: Archive unsigned IPA for Sideloadly
+        run: |
+          cd ios
+          xcodebuild -project AmorikFM.xcodeproj \
+            -scheme AmorikFM \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -archivePath build/AmorikFM.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R build/AmorikFM.xcarchive/Products/Applications/AmorikFM.app build/Payload/
+          (cd build && zip -qr ../../AmorikFM.ipa Payload)
+          ls -lh ../AmorikFM.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: AmorikFM.ipa
+
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-android]
+    needs: [build-windows, build-android, build-ios]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -201,4 +258,5 @@ jobs:
           files: |
             AmorikFM_Setup.exe
             AmorikFM.apk
+            AmorikFM.ipa
           generate_release_notes: true

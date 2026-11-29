@@ -16,7 +16,7 @@ use crate::config::AppPaths;
 use crate::db::{Database, TrackDto};
 use crate::error::AppError;
 
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const PENALTY_PHRASES: &[&str] = &[
     "sped up",
@@ -139,7 +139,7 @@ const PENALTY_WORDS: &[&str] = &[
     "нейросеть",
 ];
 
-const LIVE_BROADCAST_PHRASES: &[&str] = &[
+pub(crate) const LIVE_BROADCAST_PHRASES: &[&str] = &[
     "прямой эфир",
     "прямая трансляция",
     "трансляция",
@@ -322,7 +322,15 @@ impl MediaService {
             let s_str = start.to_string();
             let e_str = fetch_total.to_string();
             let me = self.clone();
+            let clean_own = clean.to_string();
             async move {
+                if !me.paths.ytdlp_bin.is_file() {
+                    if hint == "youtube" {
+                        return crate::native_extract::native_yt_search(&me.http, &clean_own, fetch_total).await;
+                    } else {
+                        return crate::native_extract::native_sc_search(&me.http, &clean_own, start.saturating_sub(1), limit).await;
+                    }
+                }
                 let raw = me
                     .run_ytdlp(
                         &[
@@ -446,6 +454,21 @@ impl MediaService {
         }
 
         let is_single_hint = kind == "youtube_track" || kind == "soundcloud_track";
+        if !self.paths.ytdlp_bin.is_file() {
+            if is_youtube_url(clean) || kind.starts_with("youtube_") {
+                return crate::native_extract::native_yt_inspect(&self.http, clean, is_single_hint).await;
+            }
+            if clean.to_lowercase().contains("soundcloud.com") || kind.starts_with("soundcloud_") {
+                return crate::native_extract::native_sc_inspect(&self.http, clean).await;
+            }
+            if let Some(page_audio) = self.try_inspect_html_audio(clean).await {
+                return Ok(page_audio);
+            }
+            return Err(AppError::bad_gateway(
+                "По этой ссылке не найден поддерживаемый трек или плейлист",
+            ));
+        }
+
         let mut args = vec!["--dump-single-json".to_string(), "--flat-playlist".to_string()];
         if is_single_hint {
             args.push("--no-playlist".to_string());
@@ -1794,6 +1817,16 @@ impl MediaService {
             let _ = std::fs::remove_file(&dest_path);
         }
 
+        if !self.paths.ytdlp_bin.is_file() {
+            return crate::native_extract::native_download_audio_from_url(
+                self,
+                &self.paths.audio_dir,
+                stem,
+                url_str,
+            )
+            .await;
+        }
+
         let out_tpl = self.paths.audio_dir.join(format!("{stem}.%(ext)s"));
         let raw = self
             .run_ytdlp_with_clients(
@@ -1924,6 +1957,36 @@ impl MediaService {
             fc.remove(&cache_key)
         };
 
+        if !self.paths.ytdlp_bin.is_file() {
+            if is_youtube_url(source_url) {
+                let info = crate::native_extract::native_yt_extract_audio(&self.http, source_url, data_saver).await?;
+                self.put_cached_remote(cache_key, info.clone()).await;
+                return Ok(StreamTarget::Remote(info));
+            }
+            if source_url.to_lowercase().contains("soundcloud.com") {
+                let stem = format!("prev_{}", sha16(source_url));
+                match crate::native_extract::native_sc_resolve_audio(
+                    self,
+                    source_url,
+                    &self.paths.preview_dir,
+                    &stem,
+                    false,
+                )
+                .await
+                {
+                    Ok(StreamTarget::Remote(info)) => {
+                        self.put_cached_remote(cache_key, info.clone()).await;
+                        return Ok(StreamTarget::Remote(info));
+                    }
+                    Ok(StreamTarget::File(p, m)) => return Ok(StreamTarget::File(p, m)),
+                    Err(_) => {
+                        let (p, mime) = self.ensure_preview_audio(source_url).await?;
+                        return Ok(StreamTarget::File(p, mime));
+                    }
+                }
+            }
+        }
+
         let fmt = if data_saver {
             "bestaudio[abr<=128][protocol^=http]/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best[acodec!=none][protocol^=http]/best[acodec!=none]"
         } else {
@@ -2007,7 +2070,7 @@ impl MediaService {
         self.extract_audio_remote(source_url, data_saver).await
     }
 
-    async fn download_direct_fast(&self, info: &RemoteStreamInfo, dest_path: &Path) -> Result<(), AppError> {
+    pub(crate) async fn download_direct_fast(&self, info: &RemoteStreamInfo, dest_path: &Path) -> Result<(), AppError> {
         use tokio::io::{AsyncSeekExt, AsyncWriteExt};
         let mut req = self.stream_http.get(&info.url).header("Range", "bytes=0-65535");
         for (k, v) in &info.headers {
@@ -2369,6 +2432,19 @@ impl MediaService {
             return Ok((p, mime));
         }
 
+        if !self.paths.ytdlp_bin.is_file() {
+            let (saved, _) = crate::native_extract::native_download_audio_from_url(
+                self,
+                &self.paths.preview_dir,
+                &stem,
+                source_url,
+            )
+            .await?;
+            trim_oldest_files(&self.paths.preview_dir, 15);
+            let mime = mime_for_path(&saved).to_string();
+            return Ok((saved, mime));
+        }
+
         let out_tpl = self.paths.preview_dir.join(format!("{stem}.%(ext)s"));
         self.run_ytdlp_with_clients(
             &[
@@ -2395,6 +2471,14 @@ impl MediaService {
     pub async fn probe_youtube_video(&self, source_url: &str) -> Result<(bool, bool, i64, i64), AppError> {
         if !is_youtube_url(source_url) {
             return Ok((false, false, 0, 0));
+        }
+        if !self.paths.ytdlp_bin.is_file() {
+            let (has_v, is_full, w, h, vid_stream) =
+                crate::native_extract::native_yt_probe_video(&self.http, source_url).await?;
+            if let Some(vs) = vid_stream {
+                self.put_cached_remote(format!("video:{source_url}"), vs).await;
+            }
+            return Ok((has_v, is_full, w, h));
         }
         let raw = self
             .run_ytdlp_with_clients_opt(
@@ -2495,6 +2579,13 @@ impl MediaService {
         }
         if let Some(cached) = self.get_cached_remote(&format!("video:{source_url}")).await {
             return Ok(StreamTarget::Remote(cached));
+        }
+        if !self.paths.ytdlp_bin.is_file() {
+            let (_, _, _, _, stream_opt) =
+                crate::native_extract::native_yt_probe_video(&self.http, source_url).await?;
+            let stream = stream_opt.ok_or_else(|| AppError::bad_gateway("Не удалось получить видеопоток"))?;
+            self.put_cached_remote(format!("video:{source_url}"), stream.clone()).await;
+            return Ok(StreamTarget::Remote(stream));
         }
         let raw = self
             .run_ytdlp_with_clients_opt(
@@ -2732,6 +2823,20 @@ impl MediaService {
                     .await;
                 return Ok(StreamTarget::Remote(cached));
             }
+            if !self.paths.ytdlp_bin.is_file() {
+                match crate::native_extract::native_yt_probe_video(&self.http, url).await {
+                    Ok((_, _, _, _, Some(stream))) => {
+                        self.put_cached_remote(format!("video:{url}"), stream.clone()).await;
+                        self.put_cached_remote(format!("video:track:{track_id}"), stream.clone()).await;
+                        return Ok(StreamTarget::Remote(stream));
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                }
+            }
             let raw_res = self
                 .run_ytdlp_with_clients_opt(
                     &[
@@ -2825,6 +2930,15 @@ impl MediaService {
     }
 
     async fn download_video_stem(&self, source_url: &str, stem: &str) -> Result<PathBuf, AppError> {
+        if !self.paths.ytdlp_bin.is_file() {
+            let (_, _, _, _, stream_opt) =
+                crate::native_extract::native_yt_probe_video(&self.http, source_url).await?;
+            let info = stream_opt.ok_or_else(|| AppError::bad_gateway("Не удалось скачать видеофон"))?;
+            let dest_path = self.paths.video_dir.join(format!("{stem}.mp4"));
+            self.download_direct_fast(&info, &dest_path).await?;
+            trim_oldest_files(&self.paths.video_dir, 25);
+            return Ok(dest_path);
+        }
         let out_tpl = self.paths.video_dir.join(format!("{stem}.%(ext)s"));
         self.run_ytdlp_with_clients_opt(
             &[
@@ -3303,7 +3417,7 @@ fn pick_thumbnail(entry: &Value, platform: &str) -> Option<String> {
     None
 }
 
-fn split_artist_title(raw_title: &str, raw_uploader: &str, platform: &str) -> (String, String) {
+pub(crate) fn split_artist_title(raw_title: &str, raw_uploader: &str, platform: &str) -> (String, String) {
     let title = raw_title.trim();
     let uploader = raw_uploader.trim();
     if platform == "youtube" && uploader.ends_with(" - Topic") {
@@ -3487,7 +3601,7 @@ fn pick_feed_query(category: &str, page: usize, seed_artists: &[String]) -> Stri
     }
 }
 
-fn clean_nbsp(s: &str) -> String {
+pub(crate) fn clean_nbsp(s: &str) -> String {
     s.replace('\u{00a0}', " ").trim().to_string()
 }
 
@@ -3511,7 +3625,7 @@ pub fn mime_for_ext(ext: &str) -> &'static str {
     }
 }
 
-fn ext_for_mime(mime: &str) -> &'static str {
+pub(crate) fn ext_for_mime(mime: &str) -> &'static str {
     let low = mime.to_lowercase();
     if low.contains("flac") {
         "flac"
@@ -3629,7 +3743,7 @@ fn pick_best_video_stream(data: &Value) -> Option<RemoteStreamInfo> {
     })
 }
 
-fn is_nonempty(path: &Path) -> bool {
+pub(crate) fn is_nonempty(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false)
@@ -4067,6 +4181,9 @@ impl MediaService {
     }
 
     async fn fetch_youtube_vtt_lyrics(&self, yt_url: &str) -> Option<LyricsResult> {
+        if !self.paths.ytdlp_bin.is_file() {
+            return crate::native_extract::native_yt_vtt_lyrics(&self.http, yt_url).await;
+        }
         let tmp_dir = std::env::temp_dir().join(format!("amorik_subs_{}", sha16(yt_url)));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let _ = std::fs::create_dir_all(&tmp_dir);
@@ -4184,7 +4301,7 @@ fn format_vtt_ts_to_lrc(ts_raw: &str) -> (String, f64) {
     (format!("{mins:02}:{sec_short}"), total_sec)
 }
 
-fn vtt_to_lyrics_result(vtt: &str) -> Option<LyricsResult> {
+pub(crate) fn vtt_to_lyrics_result(vtt: &str) -> Option<LyricsResult> {
     static INLINE_WORD_RE: OnceLock<Regex> = OnceLock::new();
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
     let inline_word_re = INLINE_WORD_RE

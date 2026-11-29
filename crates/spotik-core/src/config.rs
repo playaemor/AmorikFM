@@ -216,11 +216,18 @@ pub fn set_windows_autostart(enabled: bool) -> std::io::Result<()> {
 }
 
 pub fn user_music_export_dir(paths: &AppPaths) -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let trimmed = profile.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("Music").join("AmorikFM");
-        }
+    #[cfg(target_os = "ios")]
+    {
+        return paths.data_dir.join("Music");
     }
-    paths.audio_dir.join("exports")
+    #[cfg(not(target_os = "ios"))]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("Music").join("AmorikFM");
+            }
+        }
+        paths.audio_dir.join("exports")
+    }
 }

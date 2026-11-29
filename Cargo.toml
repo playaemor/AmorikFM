@@ -3,11 +3,12 @@ resolver = "2"
 members = [
     "crates/spotik-core",
     "crates/spotik-server",
+    "crates/amorik-ios",
     "src-tauri",
 ]
 
 [workspace.package]
-version = "2.1.13"
+version = "2.1.14"
 edition = "2021"
 
 [profile.release]

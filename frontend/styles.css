@@ -2763,7 +2763,7 @@ body.perf-mode .lyrics-stage {
     border: none;
   }
   .topbar {
-    padding: 8px;
+    padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left));
     gap: 6px;
   }
   .topbar-actions {
@@ -2808,7 +2808,7 @@ body.perf-mode .lyrics-stage {
     padding: 20px 16px;
   }
   .modal-backdrop {
-    padding: 12px 10px max(24px, env(safe-area-inset-bottom));
+    padding: max(12px, env(safe-area-inset-top)) 10px max(24px, env(safe-area-inset-bottom));
   }
   .modal-dialog {
     padding: 18px 14px;

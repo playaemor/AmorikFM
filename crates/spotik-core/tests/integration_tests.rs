@@ -520,6 +520,20 @@ async fn test_v215_settings_compat_playlist_count_lyrics_and_scoring() {
     assert!(is_streamable_source_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
     assert!(is_streamable_source_url("https://soundcloud.com/artist/track"));
 
+    // Pure-HTTP YouTube ID & Playlist ID extraction (used by iOS native extractors without yt-dlp)
+    assert_eq!(
+        spotik_core::native_extract::extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123"),
+        Some("dQw4w9WgXcQ".to_string())
+    );
+    assert_eq!(
+        spotik_core::native_extract::extract_youtube_video_id("https://youtu.be/abc123XYZ?si=test"),
+        Some("abc123XYZ".to_string())
+    );
+    assert_eq!(
+        spotik_core::native_extract::extract_youtube_playlist_id("https://youtube.com/playlist?list=PL4fGSI1pDJn6"),
+        Some("PL4fGSI1pDJn6".to_string())
+    );
+
     // 4. Isolated app: settings PUT, playlist remove & delete track count updates, source canonicalization & lyrics
     let (_dir, app) = setup_isolated_app();
 

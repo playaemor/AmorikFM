@@ -4526,7 +4526,9 @@ async function openSettingsModal(initialTab = 'appearance') {
   } catch {}
 
   const s = state.serverSettings || {};
-  const isAndroid = s.platform === 'android' || Boolean(window.AmorikNative);
+  const isIos = s.platform === 'ios' || Boolean(window.AmorikNative && window.AmorikNative.platform === 'ios');
+  const isAndroid = !isIos && (s.platform === 'android' || Boolean(window.AmorikNative));
+  const isMobileNative = isIos || isAndroid;
   const cc = state.prefs.customColors;
   const dlFormat = s.download_format || 'mp3';
   const exportToMusic = typeof s.export_to_music === 'boolean' ? s.export_to_music : true;
@@ -4554,7 +4556,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
   const render = () => {
     showModal(`
-      <div class="modal-title">Настройки AmorikFM (${isAndroid ? 'Android' : 'ПК'})</div>
+      <div class="modal-title">Настройки AmorikFM (${isIos ? 'iPhone / iOS' : isAndroid ? 'Android' : 'ПК'})</div>
       <div class="modal-tabs">
         <button class="modal-tab ${activeTab === 'appearance' ? 'active' : ''}" data-stab="appearance">Оформление</button>
         <button class="modal-tab ${activeTab === 'playback' ? 'active' : ''}" data-stab="playback">Звук и загрузка</button>
@@ -4629,7 +4631,7 @@ async function openSettingsModal(initialTab = 'appearance') {
         <div class="setting-row">
           <div>
             <div class="setting-row-title">Сохранять в папку «Музыка»</div>
-            <div class="setting-row-desc">${isAndroid ? 'Автоматически копировать скачанные треки с обложкой в Music/AmorikFM на телефоне' : 'Автоматически сохранять готовые файлы с обложкой и тегами в Музыка\\AmorikFM'}</div>
+            <div class="setting-row-desc">${isIos ? 'Автоматически копировать скачанные треки в приложение «Файлы» (AmorikFM)' : isAndroid ? 'Автоматически копировать скачанные треки с обложкой в Music/AmorikFM на телефоне' : 'Автоматически сохранять готовые файлы с обложкой и тегами в Музыка\\AmorikFM'}</div>
           </div>
           <input type="checkbox" class="switch-input" id="sExportToMusic" ${exportToMusic ? 'checked' : ''} />
         </div>
@@ -4653,7 +4655,7 @@ async function openSettingsModal(initialTab = 'appearance') {
         <div class="setting-row">
           <div>
             <div class="setting-row-title">Режим быстродействия</div>
-            <div class="setting-row-desc">${isAndroid ? 'Отключает размытие стекла, анимации и видеофон для экономии заряда телефона' : 'Отключает размытие стекла, анимации и видеофон для снижения нагрузки на ПК'}</div>
+            <div class="setting-row-desc">${isMobileNative ? 'Отключает размытие стекла, анимации и видеофон для экономии заряда телефона' : 'Отключает размытие стекла, анимации и видеофон для снижения нагрузки на ПК'}</div>
           </div>
           <input type="checkbox" class="switch-input" id="sPerfMode" ${state.prefs.perfMode ? 'checked' : ''} />
         </div>
@@ -4688,7 +4690,7 @@ async function openSettingsModal(initialTab = 'appearance') {
       ` : ''}
 
       ${activeTab === 'system' ? `
-        ${!isAndroid ? `
+        ${!isMobileNative ? `
           <div class="setting-row">
             <div>
               <div class="setting-row-title">Автозапуск Windows</div>
@@ -4710,10 +4712,10 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row">
           <div>
-            <div class="setting-row-title">Папка с музыкой (MP3 / FLAC)</div>
-            <div class="setting-row-desc">${esc(s.music_dir || (isAndroid ? 'Music/AmorikFM (системная папка Музыка)' : 'Музыка\\AmorikFM'))}</div>
+            <div class="setting-row-title">Папка с музыкой (MP3 / M4A)</div>
+            <div class="setting-row-desc">${esc(s.music_dir || (isIos ? 'Файлы → На iPhone → AmorikFM' : isAndroid ? 'Music/AmorikFM (системная папка Музыка)' : 'Музыка\\AmorikFM'))}</div>
           </div>
-          ${!isAndroid ? '<button class="pill-secondary" id="sOpenMusicFolderBtn">Открыть папку</button>' : '<span style="font-size:12px;color:var(--text-secondary)">MediaStore</span>'}
+          ${!isMobileNative ? '<button class="pill-secondary" id="sOpenMusicFolderBtn">Открыть папку</button>' : `<span style="font-size:12px;color:var(--text-secondary)">${isIos ? 'Файлы' : 'MediaStore'}</span>`}
         </div>
 
         <div class="setting-row">
@@ -4726,7 +4728,7 @@ async function openSettingsModal(initialTab = 'appearance') {
 
         <div class="setting-row setting-row-col">
           <div>
-            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.13')})</div>
+            <div class="setting-row-title">Обновление с GitHub (v${esc(s.version || '2.1.14')})</div>
             <div class="setting-row-desc" id="sUpdateStatus">Плейлисты, треки и кэш сохраняются при обновлении</div>
           </div>
           <div class="setting-row-actions">
@@ -4972,6 +4974,9 @@ async function openSettingsModal(initialTab = 'appearance') {
             if (info.can_auto_install && info.download_url) {
               st.textContent = `Доступна версия v${info.latest_version}`;
               instBtn.textContent = `Обновить до v${info.latest_version}`;
+            } else if (isIos && info.download_url) {
+              st.textContent = `Доступна версия v${info.latest_version} — скачайте AmorikFM.ipa и обновите через Sideloadly`;
+              instBtn.textContent = `Скачать AmorikFM.ipa (v${info.latest_version})`;
             } else {
               st.textContent = `Версия v${info.latest_version} ещё собирается или недоступна напрямую`;
               instBtn.textContent = 'Открыть GitHub Releases';
@@ -4983,7 +4988,7 @@ async function openSettingsModal(initialTab = 'appearance') {
             }
             instBtn.classList.remove('hidden');
           } else {
-            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.13'}`;
+            st.textContent = `Установлена актуальная версия v${info.app_version || '2.1.14'}`;
             instBtn.classList.add('hidden');
             if (notesBox) notesBox.classList.add('hidden');
           }

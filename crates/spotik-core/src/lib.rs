@@ -2,6 +2,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod media;
+pub mod native_extract;
 pub mod routes;
 
 use axum::body::Body;

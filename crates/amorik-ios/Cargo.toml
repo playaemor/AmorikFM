@@ -1,0 +1,12 @@
+[package]
+name = "amorik-ios"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "amorik_ios"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+spotik-core = { path = "../spotik-core" }
+tokio = { version = "1", features = ["full"] }

@@ -1,9 +1,10 @@
 {
-  "version": "2.1.13",
-  "version_code": 15,
-  "tag": "v2.1.13",
-  "release_url": "https://github.com/playaemor/AmorikFM/releases/tag/v2.1.13",
-  "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.13/AmorikFM_Setup.exe",
-  "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.13/AmorikFM.apk",
-  "notes": "AmorikFM v2.1.13:\n• Импорт плейлистов и поиск: жёсткая блокировка прямых трансляций/стримов (is_live, эфир, 24/7) и штраф для каверов, лайвов, минусовок и караоке с перепроверкой через official audio и SoundCloud.\n• Локальная статистика: в Настройках появилась вкладка «Статистика» (считается локально на устройстве: топ треков, исполнители и общее время прослушивания).\n• Текст песни как в Spotify: открывается и закрывается прямо в основном окне с нижней панели (на ПК и телефоне).\n• Телефон: кнопки калибровки (-0.5с / 0с / +0.5с) закреплены сверху без скролла и работают без лагов.\n• Android: при закрытии приложения из списка недавних вкладок воспроизведение и уведомление сразу останавливаются (при сворачивании кнопкой Home/блокировке музыка продолжает играть)."
+  "version": "2.1.14",
+  "version_code": 16,
+  "tag": "v2.1.14",
+  "release_url": "https://github.com/playaemor/AmorikFM/releases/tag/v2.1.14",
+  "windows_installer_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.14/AmorikFM_Setup.exe",
+  "android_apk_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.14/AmorikFM.apk",
+  "ios_ipa_url": "https://github.com/playaemor/AmorikFM/releases/download/v2.1.14/AmorikFM.ipa",
+  "notes": "AmorikFM v2.1.14:\n• Нативное приложение для iPhone / iPad (AmorikFM.ipa для Sideloadly): встроенный Rust-сервер и SQLite прямо на устройстве без зависимости от ПК.\n• Автономный поиск и потоковое воспроизведение YouTube (M4A) и SoundCloud (MP3) на iOS без yt-dlp/ffmpeg, фоновый звук, экран блокировки / Пункт управления (Now Playing), импорт Spotify/Яндекс Музыки, тексты, статистика и отключение музыки при закрытии приложения.\n• Включает все исправления v2.1.13 для ПК и Android."
 }

@@ -501,7 +501,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Result<Json<Value>, AppEr
         "ok": true,
         "app": "AmorikFM",
         "version": crate::config::APP_VERSION,
-        "ytdlp": state.paths.ytdlp_bin.is_file(),
+        "ytdlp": state.paths.ytdlp_bin.is_file() || cfg!(target_os = "ios"),
         "ffmpeg": state.paths.ffmpeg_bin.is_file(),
         "track_count": tracks.len(),
         "cached_count": cached_count
@@ -2068,7 +2068,7 @@ async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Value>,
 
     Ok(Json(json!({
         "version": crate::config::APP_VERSION,
-        "platform": if cfg!(windows) { "windows" } else { std::env::consts::OS },
+        "platform": if cfg!(windows) { "windows" } else if cfg!(target_os = "ios") { "ios" } else { std::env::consts::OS },
         "auto_download": s.auto_download,
         "data_saver": s.data_saver,
         "video_bg_mode": s.video_bg_mode,
@@ -2367,6 +2367,8 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
     let cur = crate::config::APP_VERSION;
     let releases_latest = format!("https://github.com/{}/releases/latest", crate::config::GITHUB_REPO);
     let fallback_release_url = format!("https://github.com/{}/releases", crate::config::GITHUB_REPO);
+    let target_asset = if cfg!(target_os = "ios") { "AmorikFM.ipa" } else { "AmorikFM_Setup.exe" };
+    let can_self_install = cfg!(windows);
 
     // 1) Primary: follow GitHub /releases/latest redirect (zero API rate limit, exact published tag)
     if let Ok(resp) = client
@@ -2382,7 +2384,7 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
                 let latest = tag.trim_start_matches('v').to_string();
                 if !latest.is_empty() && parse_semver(&latest) != (0, 0, 0) {
                     let asset_url = format!(
-                        "https://github.com/{}/releases/download/{tag}/AmorikFM_Setup.exe",
+                        "https://github.com/{}/releases/download/{tag}/{target_asset}",
                         crate::config::GITHUB_REPO
                     );
                     let asset_ok = client
@@ -2419,7 +2421,7 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
                         "download_url": dl_url,
                         "release_url": final_url,
                         "notes": notes,
-                        "can_auto_install": dl_url.is_some(),
+                        "can_auto_install": dl_url.is_some() && can_self_install,
                     }));
                 }
             }
@@ -2446,7 +2448,7 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
                 if let Some(assets) = val["assets"].as_array() {
                     for a in assets {
                         let name = a["name"].as_str().unwrap_or("");
-                        if name.eq_ignore_ascii_case("AmorikFM_Setup.exe") {
+                        if name.eq_ignore_ascii_case(target_asset) {
                             dl_url = a["browser_download_url"].as_str().map(String::from);
                             break;
                         }
@@ -2464,7 +2466,7 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
                     "download_url": dl_url,
                     "release_url": release_url,
                     "notes": val["body"].as_str().unwrap_or(""),
-                    "can_auto_install": dl_url.is_some(),
+                    "can_auto_install": dl_url.is_some() && can_self_install,
                 }));
             }
         }
@@ -2494,7 +2496,7 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
         .trim_start_matches('v')
         .to_string();
     let tag_asset_url = format!(
-        "https://github.com/{}/releases/download/v{latest}/AmorikFM_Setup.exe",
+        "https://github.com/{}/releases/download/v{latest}/{target_asset}",
         crate::config::GITHUB_REPO
     );
     let head_ok = client
@@ -2517,7 +2519,7 @@ async fn fetch_latest_github_info(client: &reqwest::Client) -> Result<Value, App
         "download_url": dl_url,
         "release_url": release_url,
         "notes": val["notes"].as_str().unwrap_or(""),
-        "can_auto_install": dl_url.is_some(),
+        "can_auto_install": dl_url.is_some() && can_self_install,
     }))
 }
 
@@ -2535,6 +2537,11 @@ async fn install_app_update(
     State(state): State<Arc<AppState>>,
     payload: Option<Json<UpdateInstallPayload>>,
 ) -> Result<Json<Value>, AppError> {
+    if cfg!(target_os = "ios") {
+        return Err(AppError::bad_request(
+            "На iOS скачайте AmorikFM.ipa из GitHub Releases и установите поверх через Sideloadly",
+        ));
+    }
     let mut url = payload.and_then(|p| p.0.download_url).unwrap_or_default();
     if url.trim().is_empty() {
         let info = fetch_latest_github_info(&state.media.http).await?;

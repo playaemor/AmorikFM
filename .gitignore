@@ -6,6 +6,10 @@
 /android/app/build/
 /android/local.properties
 *.iml
+/ios/build/
+/ios/Libs/
+/ios/AmorikFM.xcodeproj/
+AmorikFM.ipa
 
 # Bundled binaries & installers (published via GitHub Releases)
 AmorikFM.exe
